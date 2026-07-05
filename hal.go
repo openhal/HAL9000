@@ -189,6 +189,34 @@ func (h *halConversation) checkStartBuild(response string) bool {
 	return strings.Contains(response, "<start_build/>") || strings.Contains(response, "<start_build />")
 }
 
+// specRepoLineRe matches a "Repository: /abs/path" line inside a spec,
+// tolerating markdown decoration (bold markers, list bullets, backticks).
+var specRepoLineRe = regexp.MustCompile(`(?mi)^[ \t>*-]*\**(?:repository|repo[ _-]?path)\**[ \t]*:[ \t]*(.+)$`)
+
+// extractSpecRepoPath returns the repository path a spec declares itself to
+// apply to, or "" if the spec has no valid Repository line. Only absolute,
+// traversal-free paths are accepted (~ is expanded).
+func extractSpecRepoPath(specText string) string {
+	m := specRepoLineRe.FindStringSubmatch(specText)
+	if len(m) < 2 {
+		return ""
+	}
+	p := strings.Trim(strings.TrimSpace(m[1]), "`*\"'")
+	if strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			p = filepath.Join(home, p[2:])
+		}
+	}
+	if strings.Contains(p, "..") {
+		return ""
+	}
+	p = filepath.Clean(p)
+	if !filepath.IsAbs(p) {
+		return ""
+	}
+	return p
+}
+
 // ── Project Specs ───────────────────────────────────────────
 
 type projectSpec struct {
@@ -276,12 +304,19 @@ func saveSpec(name, desc, repoPath, specText string) (string, error) {
 		counter++
 	}
 
+	if err := writeSpecFile(fpath, name, desc, repoPath, specText); err != nil {
+		return fpath, err
+	}
+	return fpath, nil
+}
+
+func writeSpecFile(fpath, name, desc, repoPath, specText string) error {
 	content := fmt.Sprintf("---\nname: %s\ndescription: %s\nrepo_path: %s\ncreated_at: %s\n---\n\n%s\n",
 		name, desc, repoPath, time.Now().Format(time.RFC3339), specText)
 	if err := os.WriteFile(fpath, []byte(content), 0o644); err != nil {
-		return fpath, fmt.Errorf("writing spec: %w", err)
+		return fmt.Errorf("writing spec: %w", err)
 	}
-	return fpath, nil
+	return nil
 }
 
 func buildMasterSpec(specs []projectSpec) string {

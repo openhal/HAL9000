@@ -600,7 +600,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 							m.halThinking = true
 							m.thinkingFrame = 0
 							m.addMsg("system", "", fmt.Sprintf("Analyzing repository: %s ...", scanPath), nil)
-							prompt := fmt.Sprintf("Analyze the repository at %s thoroughly. Read the key files, understand the architecture, tech stack, data flow, and how everything connects. Explore until you fully understand the codebase, then give me a comprehensive overview. Store what you learn in memory.", scanPath)
+							prompt := fmt.Sprintf("Analyze the repository at %s thoroughly. Read the key files, understand the architecture, tech stack, data flow, and how everything connects. Explore until you fully understand the codebase, then give me a comprehensive overview. Store what you learn in memory. Important: any spec you later produce for work on this repository must include the line \"Repository: %s\" and be titled with the project's name, so workers operate on the existing repo.", scanPath, scanPath)
 							cmds = append(cmds, sendToHAL(m.conversation, prompt))
 						} else {
 							m.addMsg("system", "", "Usage: /scan <path-to-repo>", nil)
@@ -1136,27 +1136,6 @@ func handleNewSpec(m model, specText string) model {
 		}
 	}
 
-	// De-duplicate against existing projects — worker maps, statuses, and
-	// builtSpecs are all keyed by name, so a collision would silently block
-	// the second project from ever building.
-	taken := make(map[string]bool)
-	for _, s := range m.projectSpecs {
-		taken[s.name] = true
-	}
-	for n := range m.builtSpecs {
-		taken[n] = true
-	}
-	if taken[name] {
-		base := name
-		for i := 2; ; i++ {
-			candidate := fmt.Sprintf("%s %d", base, i)
-			if !taken[candidate] {
-				name = candidate
-				break
-			}
-		}
-	}
-
 	desc := ""
 	for i, line := range strings.Split(specText, "\n") {
 		line = strings.TrimSpace(line)
@@ -1170,16 +1149,49 @@ func handleNewSpec(m model, specText string) model {
 		}
 	}
 
-	// Strict ASCII-only sanitization for path safety
-	safeName := sanitizeProjectName(name)
-
-	// Use scanned repo path if available (from /scan), otherwise create under working dir
-	var repoPath string
-	if m.lastScanPath != "" {
+	// Resolve which repository this spec applies to, in priority order:
+	// an explicit "Repository:" line in the spec itself, then the most
+	// recent /scan or <project_path> target.
+	repoPath := extractSpecRepoPath(specText)
+	if repoPath == "" && m.lastScanPath != "" {
 		repoPath = m.lastScanPath
 		m.lastScanPath = ""
-	} else {
-		repoPath = filepath.Join(baseDir, safeName)
+	}
+
+	// A spec that targets an existing project's repo (or reuses its name) is
+	// an update to that project, not a new one — update it in place instead
+	// of minting a "name 2" spec and a fresh directory in baseDir.
+	for i := range m.projectSpecs {
+		p := &m.projectSpecs[i]
+		if (repoPath != "" && p.repoPath == repoPath) || strings.EqualFold(p.name, name) {
+			if repoPath != "" {
+				p.repoPath = repoPath
+			}
+			p.specText = specText
+			if desc != "" {
+				p.description = desc
+			}
+			// New spec means new work: allow this project to build again.
+			delete(m.builtSpecs, p.name)
+			if p.filePath != "" {
+				if err := writeSpecFile(p.filePath, p.name, p.description, p.repoPath, specText); err != nil {
+					m.addMsg("system", "", fmt.Sprintf("Failed to update spec: %v", err), nil)
+					return m
+				}
+			}
+			m.addMsg("system", "", fmt.Sprintf("Updated spec for existing project '%s' (repo: %s). Ctrl+B to build.", p.name, p.repoPath), nil)
+			saveSession(&m)
+			return m
+		}
+	}
+
+	// New spec for a previously built (and since de-listed) project name:
+	// clear the built flag so the build isn't silently skipped.
+	delete(m.builtSpecs, name)
+
+	// Brand-new project with no declared repo — create under the working dir.
+	if repoPath == "" {
+		repoPath = filepath.Join(baseDir, sanitizeProjectName(name))
 	}
 
 	filePath, err := saveSpec(name, desc, repoPath, specText)
@@ -1192,7 +1204,7 @@ func handleNewSpec(m model, specText string) model {
 		name: name, description: desc, repoPath: repoPath,
 		specText: specText, filePath: filePath,
 	})
-	m.addMsg("system", "", fmt.Sprintf("Saved spec: %s -> %s", name, filePath), nil)
+	m.addMsg("system", "", fmt.Sprintf("Saved spec: %s -> %s (repo: %s)", name, filePath, repoPath), nil)
 	m.addMsg("system", "", fmt.Sprintf("Total projects: %d. Ctrl+B to build.", len(m.projectSpecs)), nil)
 	saveSession(&m)
 	return m
