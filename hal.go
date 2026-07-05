@@ -191,7 +191,7 @@ func (h *halConversation) checkStartBuild(response string) bool {
 
 // specRepoLineRe matches a "Repository: /abs/path" line inside a spec,
 // tolerating markdown decoration (bold markers, list bullets, backticks).
-var specRepoLineRe = regexp.MustCompile(`(?mi)^[ \t>*-]*\**(?:repository|repo[ _-]?path)\**[ \t]*:[ \t]*(.+)$`)
+var specRepoLineRe = regexp.MustCompile(`(?mi)^[ \t>*-]*\**(?:repository|repo[ _-]?path)\**[ \t]*:\**[ \t]*(.+)$`)
 
 // extractSpecRepoPath returns the repository path a spec declares itself to
 // apply to, or "" if the spec has no valid Repository line. Only absolute,
