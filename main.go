@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	tea "charm.land/bubbletea/v2"
 )
@@ -58,12 +59,32 @@ func main() {
 		case "--model":
 			if i+1 < len(args) {
 				i++
-				setClaudeModel(args[i])
+				if resolved, ok := resolveModelArg(args[i]); ok {
+					setClaudeModel(resolved)
+				} else {
+					fmt.Fprintf(os.Stderr, "unknown model %q (known: %s)\n", args[i], knownModelNames())
+					os.Exit(1)
+				}
 			}
 		case "--thinking":
 			if i+1 < len(args) {
 				i++
-				setThinkingBudget(args[i])
+				level := strings.ToLower(strings.TrimSpace(args[i]))
+				valid := false
+				for _, e := range effortLevels {
+					if level == e {
+						valid = true
+						break
+					}
+				}
+				if !valid {
+					fmt.Fprintf(os.Stderr, "unknown thinking level %q (known: %s)\n", args[i], strings.Join(effortLevels, ", "))
+					os.Exit(1)
+				}
+				if level == "medium" {
+					level = "" // medium is the CLI default; pass no flag
+				}
+				setThinkingBudget(level)
 			}
 		}
 	}

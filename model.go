@@ -247,6 +247,35 @@ func (m *model) addMsg(role, name, text string, options []string) {
 	}
 }
 
+// upsertProgress maintains one live progress line per worker in the chat.
+// When the activity changes, the line moves to the bottom of the chat so the
+// latest status is where the user is looking; otherwise it stays put.
+func (m *model) upsertProgress(name, activity string) {
+	for i := len(m.messages) - 1; i >= 0; i-- {
+		if m.messages[i].role == "progress" && m.messages[i].name == name {
+			if m.messages[i].text == activity {
+				return
+			}
+			m.messages = append(m.messages[:i], m.messages[i+1:]...)
+			break
+		}
+	}
+	m.addMsg("progress", name, activity, nil)
+}
+
+// clearProgress removes a worker's live progress line (worker finished,
+// failed, or was discontinued).
+func (m *model) clearProgress(name string) {
+	kept := m.messages[:0]
+	for _, msg := range m.messages {
+		if msg.role == "progress" && msg.name == name {
+			continue
+		}
+		kept = append(kept, msg)
+	}
+	m.messages = kept
+}
+
 // ── Update ──────────────────────────────────────────────────
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -600,7 +629,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 							m.halThinking = true
 							m.thinkingFrame = 0
 							m.addMsg("system", "", fmt.Sprintf("Analyzing repository: %s ...", scanPath), nil)
-							prompt := fmt.Sprintf("Analyze the repository at %s thoroughly. Read the key files, understand the architecture, tech stack, data flow, and how everything connects. Explore until you fully understand the codebase, then give me a comprehensive overview. Store what you learn in memory.", scanPath)
+							prompt := fmt.Sprintf("Analyze the repository at %s thoroughly. Read the key files, understand the architecture, tech stack, data flow, and how everything connects. Explore until you fully understand the codebase, then give me a comprehensive overview. Store what you learn in memory. Important: any spec you later produce for work on this repository must include the line \"Repository: %s\" and be titled with the project's name, so workers operate on the existing repo.", scanPath, scanPath)
 							cmds = append(cmds, sendToHAL(m.conversation, prompt))
 						} else {
 							m.addMsg("system", "", "Usage: /scan <path-to-repo>", nil)
@@ -659,8 +688,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						return m, tea.Batch(cmds...)
 					case "model":
 						if cmd.arg != "" {
-							setClaudeModel(cmd.arg)
-							m.addMsg("system", "", fmt.Sprintf("Model set to: %s", getClaudeModel()), nil)
+							if resolved, ok := resolveModelArg(cmd.arg); ok {
+								setClaudeModel(resolved)
+								m.addMsg("system", "", fmt.Sprintf("Model set to: %s", resolved), nil)
+							} else {
+								m.addMsg("system", "", fmt.Sprintf("Unknown model '%s'. Known: %s", cmd.arg, knownModelNames()), nil)
+							}
 						} else {
 							// Find current model cursor
 							cur := 0
@@ -840,7 +873,9 @@ Keys
 			if voiceLine != "" {
 				m.voice.sayAsync(voiceLine)
 			} else {
-				m.voice.sayShort(firstSentence(displayText))
+				// No <voice> tag — the first sentence IS the answer, so speak
+				// it in full rather than routing through sayShort's cap.
+				m.voice.sayAsync(firstSentence(displayText))
 			}
 
 			mems := extractAllMemories(msg.text)
@@ -905,6 +940,10 @@ Keys
 
 	case workerStatusMsg:
 		m.workerStatuses[msg.name] = msg.status
+		switch msg.status {
+		case statusCompleted, statusFailed, statusAuditFailed:
+			m.clearProgress(msg.name)
+		}
 		switch msg.status {
 		case statusCompleted:
 			w := m.orch.getWorker(msg.name)
@@ -983,8 +1022,12 @@ Keys
 		cmds = append(cmds, waitForStatus(m.orch.statusCh))
 
 	case workerOutputMsg:
-		// Output is stored in worker's outputLog and viewable via /inspect.
-		// Don't flood the chat with every streaming fragment.
+		// Full output is stored in the worker's outputLog (viewable via
+		// /inspect); the chat gets a single live-updating activity line per
+		// worker instead of every streaming fragment.
+		if activity := m.orch.getLastActivity(msg.name); activity != "" {
+			m.upsertProgress(msg.name, activity)
+		}
 		cmds = append(cmds, waitForOutput(m.orch.outputCh))
 
 	case workerQuestionMsg:
@@ -1136,27 +1179,6 @@ func handleNewSpec(m model, specText string) model {
 		}
 	}
 
-	// De-duplicate against existing projects — worker maps, statuses, and
-	// builtSpecs are all keyed by name, so a collision would silently block
-	// the second project from ever building.
-	taken := make(map[string]bool)
-	for _, s := range m.projectSpecs {
-		taken[s.name] = true
-	}
-	for n := range m.builtSpecs {
-		taken[n] = true
-	}
-	if taken[name] {
-		base := name
-		for i := 2; ; i++ {
-			candidate := fmt.Sprintf("%s %d", base, i)
-			if !taken[candidate] {
-				name = candidate
-				break
-			}
-		}
-	}
-
 	desc := ""
 	for i, line := range strings.Split(specText, "\n") {
 		line = strings.TrimSpace(line)
@@ -1170,16 +1192,49 @@ func handleNewSpec(m model, specText string) model {
 		}
 	}
 
-	// Strict ASCII-only sanitization for path safety
-	safeName := sanitizeProjectName(name)
-
-	// Use scanned repo path if available (from /scan), otherwise create under working dir
-	var repoPath string
-	if m.lastScanPath != "" {
+	// Resolve which repository this spec applies to, in priority order:
+	// an explicit "Repository:" line in the spec itself, then the most
+	// recent /scan or <project_path> target.
+	repoPath := extractSpecRepoPath(specText)
+	if repoPath == "" && m.lastScanPath != "" {
 		repoPath = m.lastScanPath
 		m.lastScanPath = ""
-	} else {
-		repoPath = filepath.Join(baseDir, safeName)
+	}
+
+	// A spec that targets an existing project's repo (or reuses its name) is
+	// an update to that project, not a new one — update it in place instead
+	// of minting a "name 2" spec and a fresh directory in baseDir.
+	for i := range m.projectSpecs {
+		p := &m.projectSpecs[i]
+		if (repoPath != "" && p.repoPath == repoPath) || strings.EqualFold(p.name, name) {
+			if repoPath != "" {
+				p.repoPath = repoPath
+			}
+			p.specText = specText
+			if desc != "" {
+				p.description = desc
+			}
+			// New spec means new work: allow this project to build again.
+			delete(m.builtSpecs, p.name)
+			if p.filePath != "" {
+				if err := writeSpecFile(p.filePath, p.name, p.description, p.repoPath, specText); err != nil {
+					m.addMsg("system", "", fmt.Sprintf("Failed to update spec: %v", err), nil)
+					return m
+				}
+			}
+			m.addMsg("system", "", fmt.Sprintf("Updated spec for existing project '%s' (repo: %s). Ctrl+B to build.", p.name, p.repoPath), nil)
+			saveSession(&m)
+			return m
+		}
+	}
+
+	// New spec for a previously built (and since de-listed) project name:
+	// clear the built flag so the build isn't silently skipped.
+	delete(m.builtSpecs, name)
+
+	// Brand-new project with no declared repo — create under the working dir.
+	if repoPath == "" {
+		repoPath = filepath.Join(baseDir, sanitizeProjectName(name))
 	}
 
 	filePath, err := saveSpec(name, desc, repoPath, specText)
@@ -1192,7 +1247,7 @@ func handleNewSpec(m model, specText string) model {
 		name: name, description: desc, repoPath: repoPath,
 		specText: specText, filePath: filePath,
 	})
-	m.addMsg("system", "", fmt.Sprintf("Saved spec: %s -> %s", name, filePath), nil)
+	m.addMsg("system", "", fmt.Sprintf("Saved spec: %s -> %s (repo: %s)", name, filePath, repoPath), nil)
 	m.addMsg("system", "", fmt.Sprintf("Total projects: %d. Ctrl+B to build.", len(m.projectSpecs)), nil)
 	saveSession(&m)
 	return m
@@ -1308,6 +1363,8 @@ func handleDiscontinue(m model, projectName string) model {
 	m.projectSpecs = append(m.projectSpecs[:found], m.projectSpecs[found+1:]...)
 
 	// Remove worker, audit worker, and built flag
+	m.clearProgress(spec.name)
+	m.clearProgress(spec.name + " (audit)")
 	delete(m.workerStatuses, spec.name)
 	delete(m.workerStatuses, spec.name+" (audit)")
 	m.orch.removeWorker(spec.name)
@@ -1380,6 +1437,33 @@ var claudeModelList = []claudeModelEntry{
 	{"Opus 4.6", "claude-opus-4-6"},
 	{"Sonnet 4.6", "claude-sonnet-4-6"},
 	{"Haiku 4.5", "claude-haiku-4-5-20251001"},
+}
+
+// modelAliases are shorthand names the claude CLI accepts directly.
+var modelAliases = map[string]bool{"opus": true, "sonnet": true, "haiku": true}
+
+// resolveModelArg validates a user-supplied model name against known aliases,
+// IDs, and display names. Returns the value to pass to the claude CLI.
+func resolveModelArg(arg string) (string, bool) {
+	a := strings.ToLower(strings.TrimSpace(arg))
+	if modelAliases[a] {
+		return a, true
+	}
+	for _, e := range claudeModelList {
+		if a == e.id || a == strings.ToLower(e.display) {
+			return e.id, true
+		}
+	}
+	return "", false
+}
+
+// knownModelNames lists accepted /model arguments for error messages.
+func knownModelNames() string {
+	names := []string{"opus", "sonnet", "haiku"}
+	for _, e := range claudeModelList {
+		names = append(names, e.id)
+	}
+	return strings.Join(names, ", ")
 }
 
 var effortLevels = []string{"low", "medium", "high", "max"}

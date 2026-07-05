@@ -341,8 +341,11 @@ func (v *halVoice) sayAsync(text string) {
 	}()
 }
 
+// sayShort speaks brief status lines; anything too long to be a status blip
+// is replaced with a rotating acknowledgement. Measured in runes so multibyte
+// text isn't unfairly truncated.
 func (v *halVoice) sayShort(text string) {
-	if len(text) < 100 {
+	if len([]rune(text)) < 200 {
 		v.sayAsync(text)
 	} else {
 		v.acknowledge()

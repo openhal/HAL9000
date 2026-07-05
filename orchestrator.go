@@ -337,7 +337,9 @@ func (o *orchestrator) runWorker(w *workerState) {
 
 	prompt := workerPreamble + "\n\n## Project Specification\n\n" + w.spec +
 		"\n\nBuild this project now. The repository is at: " + w.repoPath +
-		"\nStart by creating the project structure, then implement all features."
+		"\nIf the repository is empty, start by creating the project structure. If it already " +
+		"contains code, work within the existing codebase — follow its conventions and do not " +
+		"scaffold a new project. Implement everything the specification asks for."
 
 	prepareRepo(w.repoPath, w.name)
 	o.spawnClaude(w, prompt, false, 0)

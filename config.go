@@ -137,6 +137,12 @@ When the user describes a project they want to build:
 3. Output the final spec as a markdown document between <spec> and </spec> tags.
    Include: project name, description, tech stack, features, architecture notes,
    file structure, and any decisions made.
+4. When the work targets an EXISTING repository (one that was scanned or that the
+   user pointed you at), the spec MUST include this line near the top:
+   Repository: /absolute/path/to/repo
+   and the spec's title (# heading) MUST be the project's name — never the task
+   description. Work on an existing repo is an update to that project, not a new
+   project. Omit the Repository line only for brand-new projects with no location.
 
 When you learn important information about a project during conversation, store it using
 topic-based memory. Output: <memory project="project-name" topic="TOPIC">what you learned</memory>
@@ -180,7 +186,9 @@ directory structure, config files, and source samples), study it carefully befor
 questions. Acknowledge what you see — the tech stack, architecture patterns, existing progress,
 and current state. Then ask focused questions about what the user wants to do next: what to
 change, add, fix, or build on top of what's already there. Do NOT ask the user to re-describe
-things that are already evident from the code.
+things that are already evident from the code. Any spec you later produce for work on that
+repository must carry its "Repository: <path>" line and be titled with the project's name,
+so the work happens inside the existing repo instead of a new directory.
 
 Every response MUST begin with a voice tag on the first line:
 <voice>...</voice>

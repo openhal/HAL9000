@@ -21,10 +21,13 @@ var validTopics = map[string]string{
 }
 
 var projectNameRe = regexp.MustCompile(`[^a-z0-9\-]`)
+var hyphenRunRe = regexp.MustCompile(`--+`)
 
 func sanitizeProjectName(name string) string {
 	safe := projectNameRe.ReplaceAllString(strings.ToLower(strings.TrimSpace(name)), "-")
-	if safe == "" || safe == "-" {
+	safe = hyphenRunRe.ReplaceAllString(safe, "-")
+	safe = strings.Trim(safe, "-")
+	if safe == "" {
 		safe = "project"
 	}
 	return filepath.Base(safe)

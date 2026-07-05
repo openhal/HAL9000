@@ -507,6 +507,9 @@ func formatMessage(msg chatMessage, maxW int) []string {
 			return formatPrefixed("\033[38;2;80;180;255;1m YOU \033[0m", "\033[38;2;255;180;80m", msg.text, maxW)
 		}
 		return formatPrefixed("\033[38;2;80;180;255;1m YOU \033[0m", "\033[38;2;230;230;230m", msg.text, maxW)
+	case "progress":
+		line := fmt.Sprintf(" \033[38;2;80;200;120m▶\033[0m \033[38;2;180;140;60m%s\033[0m \033[38;2;120;120;120;3m%s\033[0m", msg.name, msg.text)
+		return []string{truncateVisible(line, maxW)}
 	case "system", "ephemeral":
 		var sysLines []string
 		for _, line := range strings.Split(msg.text, "\n") {
