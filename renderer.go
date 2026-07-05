@@ -1,8 +1,8 @@
 package main
 
 import (
-	"fmt"
 	"math"
+	"strconv"
 	"strings"
 )
 
@@ -23,12 +23,24 @@ var (
 	eyePos      = [3]float64{rSphere, 0, 0}
 	lightP      [3]float64
 	lightR      [3]float64
+
+	sinPtab, cosPtab [phiSteps]float64
+
+	// Reusable frame buffers to avoid per-frame allocations.
+	eyeBuf, eyeZone []int
+	eyeZbuf, eyeLum []float64
+	eyeBufSize      int
 )
 
 func init() {
 	blocksRunes = []rune(blocks)
 	lightP = vecNorm([3]float64{-0.3, -0.5, -0.7})
 	lightR = vecNorm([3]float64{0.6, 0.2, 0.5})
+	for ip := 0; ip < phiSteps; ip++ {
+		phi := float64(ip) / phiSteps * 2 * math.Pi
+		sinPtab[ip] = math.Sin(phi)
+		cosPtab[ip] = math.Cos(phi)
+	}
 }
 
 func vecNorm(v [3]float64) [3]float64 {
@@ -67,8 +79,8 @@ func easeInOut(t float64) float64 {
 }
 
 const (
-	gazeHoldTime  = 8.0  // seconds to hold gaze at camera
-	gazeBlendTime = 1.5  // seconds to smoothly transition in/out
+	gazeHoldTime  = 8.0 // seconds to hold gaze at camera
+	gazeBlendTime = 1.5 // seconds to smoothly transition in/out
 )
 
 func renderEye(cols, rows int, timeS, cycle, sinceSpeech float64) string {
@@ -76,10 +88,17 @@ func renderEye(cols, rows int, timeS, cycle, sinceSpeech float64) string {
 	k1 := float64(rows) * 0.32 * k2Const / rSphere
 
 	size := rows * cols
-	buf := make([]int, size)
-	zbuf := make([]float64, size)
-	zone := make([]int, size)
-	lumV := make([]float64, size)
+	if size != eyeBufSize {
+		eyeBuf = make([]int, size)
+		eyeZbuf = make([]float64, size)
+		eyeZone = make([]int, size)
+		eyeLum = make([]float64, size)
+		eyeBufSize = size
+	}
+	buf, zbuf, zone, lumV := eyeBuf, eyeZbuf, eyeZone, eyeLum
+	clear(buf)
+	clear(zone)
+	clear(lumV)
 
 	for i := range zbuf {
 		zbuf[i] = -1e9
@@ -118,8 +137,7 @@ func renderEye(cols, rows int, timeS, cycle, sinceSpeech float64) string {
 		sinT, cosT := math.Sin(theta), math.Cos(theta)
 
 		for ip := 0; ip < phiSteps; ip++ {
-			phi := float64(ip) / phiSteps * 2 * math.Pi
-			sinP, cosP := math.Sin(phi), math.Cos(phi)
+			sinP, cosP := sinPtab[ip], cosPtab[ip]
 
 			x := rSphere * sinT * cosP
 			y := rSphere * cosT
@@ -198,6 +216,7 @@ func renderEye(cols, rows int, timeS, cycle, sinceSpeech float64) string {
 	sb.Grow(size * 20)
 
 	for y := 0; y < rows; y++ {
+		lastR, lastG, lastB := -1, -1, -1
 		for x := 0; x < cols; x++ {
 			idx := y*cols + x
 			ci := buf[idx]
@@ -234,7 +253,17 @@ func renderEye(cols, rows int, timeS, cycle, sinceSpeech float64) string {
 				b = int(50 + 120*v)
 			}
 
-			fmt.Fprintf(&sb, "\033[38;2;%d;%d;%dm%c", r, g, b, ch)
+			if r != lastR || g != lastG || b != lastB {
+				sb.WriteString("\033[38;2;")
+				sb.WriteString(strconv.Itoa(r))
+				sb.WriteByte(';')
+				sb.WriteString(strconv.Itoa(g))
+				sb.WriteByte(';')
+				sb.WriteString(strconv.Itoa(b))
+				sb.WriteByte('m')
+				lastR, lastG, lastB = r, g, b
+			}
+			sb.WriteRune(ch)
 		}
 		sb.WriteString("\033[0m")
 		if y < rows-1 {

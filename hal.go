@@ -16,38 +16,62 @@ import (
 
 var errInterrupted = errors.New("interrupted")
 
+var specNameRe = regexp.MustCompile(`[^\w\-]`)
+
 // ── HAL Conversation ────────────────────────────────────────
 
 type halConversation struct {
-	mu        sync.Mutex
+	sendMu    sync.Mutex   // serializes concurrent send() calls
+	sessionMu sync.RWMutex // guards reads/writes of sessionID ONLY
 	sessionID string
 	cancelMu  sync.Mutex
 	cancelFn  context.CancelFunc
+	gen       uint64 // guarded by cancelMu; bumped on interrupt
 }
 
-// getSessionID returns the session ID under lock.
+// getSessionID returns the session ID under the session lock.
 func (h *halConversation) getSessionID() string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.sessionMu.RLock()
+	defer h.sessionMu.RUnlock()
 	return h.sessionID
+}
+
+// setSessionID stores the session ID under the session lock.
+func (h *halConversation) setSessionID(id string) {
+	h.sessionMu.Lock()
+	defer h.sessionMu.Unlock()
+	h.sessionID = id
 }
 
 // interrupt cancels any in-flight send
 func (h *halConversation) interrupt() {
 	h.cancelMu.Lock()
 	defer h.cancelMu.Unlock()
+	h.gen++
 	if h.cancelFn != nil {
 		h.cancelFn()
 		h.cancelFn = nil
 	}
 }
 
-func (h *halConversation) send(userMsg string) (string, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+// generation returns the current interrupt generation.
+func (h *halConversation) generation() uint64 {
+	h.cancelMu.Lock()
+	defer h.cancelMu.Unlock()
+	return h.gen
+}
+
+func (h *halConversation) send(gen uint64, userMsg string) (string, error) {
+	h.sendMu.Lock()
+	defer h.sendMu.Unlock()
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	h.cancelMu.Lock()
+	if h.gen != gen {
+		h.cancelMu.Unlock()
+		return "", errInterrupted
+	}
 	h.cancelFn = cancel
 	h.cancelMu.Unlock()
 	defer func() {
@@ -56,8 +80,12 @@ func (h *halConversation) send(userMsg string) (string, error) {
 		h.cancelMu.Unlock()
 	}()
 
+	// Read the current session ID briefly; do NOT hold the session lock
+	// across the blocking cmd.Output() exec below.
+	sessionID := h.getSessionID()
+
 	var prompt string
-	if h.sessionID == "" {
+	if sessionID == "" {
 		// First message: include system prompt + portfolio summary only (saves tokens)
 		var sb strings.Builder
 		sb.WriteString(halSystemPrompt)
@@ -74,15 +102,15 @@ func (h *halConversation) send(userMsg string) (string, error) {
 	}
 
 	// Use "--" to prevent prompt from being parsed as flags
-	args := []string{"-p", "--output-format", "json"}
-	if claudeModel != "" {
-		args = append(args, "--model", claudeModel)
+	args := []string{"-p", "--output-format", "json", "--dangerously-skip-permissions"}
+	if m := getClaudeModel(); m != "" {
+		args = append(args, "--model", m)
 	}
-	if thinkingBudget != "" {
-		args = append(args, "--effort", thinkingBudget)
+	if t := getThinkingBudget(); t != "" {
+		args = append(args, "--effort", t)
 	}
-	if h.sessionID != "" {
-		args = append(args, "--resume", h.sessionID)
+	if sessionID != "" {
+		args = append(args, "--resume", sessionID)
 	}
 	args = append(args, "--", prompt)
 
@@ -112,7 +140,7 @@ func (h *halConversation) send(userMsg string) (string, error) {
 	}
 
 	if data.SessionID != "" {
-		h.sessionID = data.SessionID
+		h.setSessionID(data.SessionID)
 	}
 
 	switch v := data.Result.(type) {
@@ -137,16 +165,24 @@ func (h *halConversation) send(userMsg string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-func (h *halConversation) extractSpec(response string) string {
-	start := strings.Index(response, "<spec>")
-	if start < 0 {
-		return ""
+// extractAllSpecs returns every <spec>...</spec> block in response order.
+// HAL may emit multiple specs in one turn (e.g. "build 3 todo apps"), so
+// all blocks are collected.
+func (h *halConversation) extractAllSpecs(response string) []string {
+	var specs []string
+	rest := response
+	for {
+		start := strings.Index(rest, "<spec>")
+		if start < 0 {
+			return specs
+		}
+		end := strings.Index(rest, "</spec>")
+		if end < 0 || end <= start {
+			return specs
+		}
+		specs = append(specs, strings.TrimSpace(rest[start+6:end]))
+		rest = rest[end+len("</spec>"):]
 	}
-	end := strings.Index(response, "</spec>")
-	if end < 0 || end <= start {
-		return ""
-	}
-	return strings.TrimSpace(response[start+6 : end])
 }
 
 func (h *halConversation) checkStartBuild(response string) bool {
@@ -195,15 +231,21 @@ func listSpecs() []projectSpec {
 						desc = strings.TrimSpace(line[12:])
 					} else if strings.HasPrefix(line, "repo_path:") {
 						rp := strings.TrimSpace(line[10:])
-						// Validate repo_path is under projects dir
-						if !filepath.IsAbs(rp) || strings.Contains(rp, "..") {
-							rp = filepath.Join(filepath.Dir(specsDir), filepath.Base(rp))
+						if rp != "" {
+							// Validate repo_path is under projects dir
+							if !filepath.IsAbs(rp) || strings.Contains(rp, "..") {
+								rp = filepath.Join(filepath.Dir(specsDir), filepath.Base(rp))
+							}
+							repoPath = rp
 						}
-						repoPath = rp
 					}
 				}
 				text = strings.TrimSpace(text[3+end+3:])
 			}
+		}
+
+		if repoPath == "" {
+			repoPath = filepath.Join(baseDir, sanitizeProjectName(name))
 		}
 
 		specs = append(specs, projectSpec{
@@ -215,8 +257,7 @@ func listSpecs() []projectSpec {
 }
 
 func saveSpec(name, desc, repoPath, specText string) (string, error) {
-	re := regexp.MustCompile(`[^\w\-]`)
-	safeName := re.ReplaceAllString(strings.ToLower(strings.TrimSpace(name)), "_")
+	safeName := specNameRe.ReplaceAllString(strings.ToLower(strings.TrimSpace(name)), "_")
 	if safeName == "" {
 		safeName = "project"
 	}

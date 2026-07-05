@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -39,15 +38,27 @@ type workerQuestionMsg struct {
 
 type halResponseMsg struct {
 	text       string
-	specText   string
+	specTexts  []string
 	startBuild bool
 	err        error
+	conv       *halConversation // conversation the response belongs to (stale check)
+}
+
+// voiceSwitchedMsg reports the result of an asynchronous voice switch performed
+// off the Update goroutine (so network downloads never freeze the TUI).
+type voiceSwitchedMsg struct {
+	result string
+}
+
+// voiceInitDoneMsg reports the final status of the background voice init.
+type voiceInitDoneMsg struct {
+	status voiceStatus
 }
 
 // ── Chat message ────────────────────────────────────────────
 
 type chatMessage struct {
-	role    string // "hal", "user", "system", "worker", "question"
+	role    string // "hal", "user", "system", "question" ("worker" appears only in sessions saved by older versions)
 	name    string
 	text    string
 	options []string
@@ -55,33 +66,39 @@ type chatMessage struct {
 
 // ── Model ───────────────────────────────────────────────────
 
+// pasteEntry holds a collapsed paste: the "[pasted N lines]" summary shown in
+// the input and the full content it stands for.
+type pasteEntry struct {
+	summary, content string
+}
+
 type model struct {
 	width, height int
 	startTime     time.Time
 	input         textarea.Model
 
 	messages    []chatMessage
-	halThinking    bool   // track thinking state instead of string matching
+	halThinking bool // track thinking state instead of string matching
 
-	workerStatuses  map[string]workerStatus
-	conversation    *halConversation
-	orch            *orchestrator
-	voice           *halVoice
-	projectSpecs    []projectSpec
-	buildStarted    bool
-	currentQuestion *workerQuestionMsg
+	workerStatuses   map[string]workerStatus
+	conversation     *halConversation
+	orch             *orchestrator
+	voice            *halVoice
+	projectSpecs     []projectSpec
+	buildStarted     bool
+	currentQuestion  *workerQuestionMsg
 	pendingQuestions []workerQuestionMsg
-	lastHALSpoke    time.Time // when HAL last produced a message (for eye gaze)
-	inspecting      string    // worker name being inspected ("" = normal chat)
-	chatScroll      int       // lines scrolled up from bottom (0 = pinned to bottom)
-	thinkingFrame   int       // animation frame counter for thinking shimmer
-	pendingConfirm  string    // pending confirmation action (e.g. "forget-all", "forget:projectname")
-	quitPending     time.Time // when first Ctrl+C was pressed (zero = not pending)
-	escPending      time.Time // when first Esc was pressed for input clear
+	lastHALSpoke     time.Time // when HAL last produced a message (for eye gaze)
+	inspecting       string    // worker name being inspected ("" = normal chat)
+	chatScroll       int       // lines scrolled up from bottom (0 = pinned to bottom)
+	chatScrollMax    *int      // last max scroll computed during render (shared pointer so View, a value receiver, can update it)
+	thinkingFrame    int       // animation frame counter for thinking shimmer
+	pendingConfirm   string    // pending confirmation action (e.g. "forget-all", "forget:projectname")
+	quitPending      time.Time // when first Ctrl+C was pressed (zero = not pending)
+	escPending       time.Time // when first Esc was pressed for input clear
 
 	// Paste collapse
-	pastedContent string // full pasted text (stored when paste exceeds threshold)
-	pasteLines    int    // number of lines in the paste
+	pastes []pasteEntry // collapsed pastes in input order (expanded on send)
 
 	lastSentText string // last sent message text (for restore on interrupt)
 	lastScanPath string // repo path from most recent /scan, consumed by handleNewSpec
@@ -98,6 +115,12 @@ type model struct {
 	effortCursor        int // index into effortLevels
 	modelPickerSelected int // -1 = not yet selected, >= 0 = locked model index
 	effortSelected      int // -1 = not yet selected, >= 0 = locked effort index
+
+	showWorkerPanel bool // left-side worker panel visibility
+
+	// Projects whose build+audit both completed. Persists across sessions
+	// so we don't re-dispatch them on the next Ctrl+B / <start_build/>.
+	builtSpecs map[string]bool
 }
 
 func newModel() model {
@@ -107,37 +130,37 @@ func newModel() model {
 	ti.CharLimit = 2000
 	ti.ShowLineNumbers = false
 	ti.SetHeight(3)
-	ti.KeyMap.InsertNewline.SetKeys("shift+enter")
+	ti.KeyMap.InsertNewline.SetKeys("shift+enter", "ctrl+j")
 
 	m := model{
-		startTime:      time.Now(),
-		input:          ti,
-		workerStatuses: make(map[string]workerStatus),
-		conversation:   &halConversation{},
-		orch:           newOrchestrator(),
-		voice:          newHALVoice(),
-		projectSpecs:   listSpecs(),
+		startTime:       time.Now(),
+		input:           ti,
+		workerStatuses:  make(map[string]workerStatus),
+		conversation:    &halConversation{},
+		orch:            newOrchestrator(),
+		voice:           newHALVoice(),
+		projectSpecs:    listSpecs(),
+		showWorkerPanel: true,
+		builtSpecs:      make(map[string]bool),
+		chatScrollMax:   new(int),
 	}
 
 	// Restore session if available
-	if sd := loadSession(); sd != nil {
-		m.conversation.sessionID = sd.HALSessionID
+	if sd, corrupt := loadSession(); sd != nil {
+		m.conversation.setSessionID(sd.HALSessionID)
 		m.buildStarted = sd.BuildStarted
-
-		// Restore worker statuses for display
-		for _, ws := range sd.Workers {
-			m.workerStatuses[ws.Name] = statusFromString(ws.Status)
-			// Re-create worker state entries so they show in the panel
-			m.orch.mu.Lock()
-			m.orch.workers[ws.Name] = &workerState{
-				name:      ws.Name,
-				repoPath:  ws.RepoPath,
-				status:    statusFromString(ws.Status),
-				sessionID: ws.SessionID,
-				isAudit:   ws.IsAudit,
-			}
-			m.orch.mu.Unlock()
+		if sd.ShowWorkerPanel != nil {
+			m.showWorkerPanel = *sd.ShowWorkerPanel
 		}
+		for _, name := range sd.BuiltSpecs {
+			m.builtSpecs[name] = true
+		}
+
+		// Do not restore workers — their subprocesses died with the
+		// previous app session. Restoring them would leave stale "running"
+		// entries in the panel and block new builds via handleStartBuild's
+		// "already has a worker" check.
+		_ = sd.Workers
 
 		// Restore chat messages
 		if len(sd.Messages) > 0 {
@@ -156,15 +179,22 @@ func newModel() model {
 		greeting := timeGreeting()
 		m.messages = append(m.messages, chatMessage{
 			role: "hal",
-			text: greeting + " I am HAL 9000. Tell me about the projects you would like to build.",
+			text: greeting,
 		})
 		m.lastHALSpoke = time.Now()
-		m.voice.sayShort(greeting + " I am HAL 9000.")
+		m.voice.sayShort(greeting)
+
+		if corrupt {
+			m.messages = append(m.messages, chatMessage{
+				role: "system",
+				text: "Previous session file was corrupt and could not be restored; it was saved as session.json.corrupt.",
+			})
+		}
 
 		if len(m.projectSpecs) > 0 {
 			m.messages = append(m.messages, chatMessage{
 				role: "system",
-				text: fmt.Sprintf("Found %d existing project spec(s) in %s", len(m.projectSpecs), specsDir),
+				text: fmt.Sprintf("Found %d existing project spec(s).", len(m.projectSpecs)),
 			})
 		}
 	}
@@ -179,7 +209,12 @@ func (m model) Init() tea.Cmd {
 		waitForStatus(m.orch.statusCh),
 		waitForOutput(m.orch.outputCh),
 		waitForQuestion(m.orch.questionCh),
+		waitForVoiceInit(m.voice),
 	)
+}
+
+func waitForVoiceInit(v *halVoice) tea.Cmd {
+	return func() tea.Msg { return voiceInitDoneMsg{status: <-v.initDone} }
 }
 
 func tickCmd() tea.Cmd {
@@ -226,11 +261,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.MouseWheelMsg:
 		if msg.Button == tea.MouseWheelUp {
-			m.chatScroll += 3
+			m.chatScroll = min(m.chatScroll+3, *m.chatScrollMax)
 		} else if msg.Button == tea.MouseWheelDown {
 			m.chatScroll = max(0, m.chatScroll-3)
 		}
-		// Consume all mouse events — don't let them reach the textarea
 		return m, tea.Batch(cmds...)
 
 	case tickMsg:
@@ -243,10 +277,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		pasted := msg.Content
 		lines := strings.Count(pasted, "\n") + 1
 		if lines > 4 {
-			m.pastedContent = pasted
-			m.pasteLines = lines
 			existing := m.input.Value()
 			summary := fmt.Sprintf("[pasted %d lines]", lines)
+			m.pastes = append(m.pastes, pasteEntry{summary: summary, content: pasted})
 			m.input.SetValue(existing + summary)
 			m.input.CursorEnd()
 			return m, tea.Batch(cmds...)
@@ -329,7 +362,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					selected := m.pickerOptions[m.pickerCursor]
 					action := m.pickerAction
 					m.pickerActive = false
-					m = handlePickerSelect(m, action, selected)
+					var selCmd tea.Cmd
+					m, selCmd = handlePickerSelect(m, action, selected)
+					if selCmd != nil {
+						cmds = append(cmds, selCmd)
+					}
 					saveSession(&m)
 				case "esc":
 					m.pickerActive = false
@@ -379,35 +416,44 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.addMsg("system", "", "Copied last HAL response to clipboard.", nil)
 			}
 		case "ctrl+w":
+			// Cycle inspection through worker names, then back to off.
 			names := m.orch.workerNames()
-			sort.Strings(names)
 			if len(names) == 0 {
 				m.addMsg("system", "", "No workers to inspect.", nil)
-			} else if m.inspecting == "" {
+				return m, tea.Batch(cmds...)
+			}
+			sort.Strings(names)
+			if m.inspecting == "" {
 				m.inspecting = names[0]
-				m.chatScroll = 0
 			} else {
-				next := ""
+				idx := -1
 				for i, n := range names {
-					if n == m.inspecting && i+1 < len(names) {
-						next = names[i+1]
+					if n == m.inspecting {
+						idx = i
 						break
 					}
 				}
-				if next == "" {
+				if idx < 0 || idx == len(names)-1 {
+					// Current worker gone, or last in cycle → turn off.
 					m.inspecting = ""
-					m.chatScroll = 0
 				} else {
-					m.inspecting = next
-					m.chatScroll = 0
+					m.inspecting = names[idx+1]
 				}
 			}
+			m.chatScroll = 0
+			return m, tea.Batch(cmds...)
 		case "pgup", "shift+up":
-			m.chatScroll += 10
+			m.chatScroll = min(m.chatScroll+10, *m.chatScrollMax)
 		case "pgdown", "shift+down":
 			m.chatScroll = max(0, m.chatScroll-10)
+		case "up":
+			m.input.MoveToBegin()
+			return m, tea.Batch(cmds...)
+		case "down":
+			m.input.MoveToEnd()
+			return m, tea.Batch(cmds...)
 		case "home":
-			m.chatScroll = 999999 // will be clamped in view
+			m.chatScroll = *m.chatScrollMax
 		case "end":
 			m.chatScroll = 0
 		case "esc":
@@ -433,8 +479,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else if m.input.Value() != "" {
 				if !m.escPending.IsZero() && time.Since(m.escPending) < 2*time.Second {
 					m.input.SetValue("")
-					m.pastedContent = ""
-					m.pasteLines = 0
+					m.pastes = nil
 					m.escPending = time.Time{}
 				} else {
 					m.escPending = time.Now()
@@ -443,13 +488,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		case "enter":
 			text := strings.TrimSpace(m.input.Value())
-			// Expand collapsed paste back to full content
-			if m.pastedContent != "" {
-				summary := fmt.Sprintf("[pasted %d lines]", m.pasteLines)
-				text = strings.Replace(text, summary, m.pastedContent, 1)
-				m.pastedContent = ""
-				m.pasteLines = 0
+			// Expand collapsed pastes back to full content, in paste order
+			for _, p := range m.pastes {
+				text = strings.Replace(text, p.summary, p.content, 1)
 			}
+			m.pastes = nil
 			if text != "" {
 				m.lastSentText = text
 				m.input.SetValue("")
@@ -464,11 +507,36 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						if action == "forget-all" {
 							deleteAllMemory()
 							go rebuildIndex()
-							m.addMsg("system", "", "All memory wiped.", nil)
+							for _, name := range m.orch.workerNames() {
+								m.orch.removeWorker(name)
+							}
+							m.workerStatuses = make(map[string]workerStatus)
+							m.builtSpecs = make(map[string]bool)
+							// Also wipe stored specs — otherwise old specs on
+							// disk get re-dispatched on the next build.
+							for _, spec := range m.projectSpecs {
+								if spec.filePath != "" {
+									os.Remove(spec.filePath)
+								}
+							}
+							m.projectSpecs = nil
+							m.buildStarted = false
+							// Reset HAL's Claude session — otherwise prior turns
+							// (with Worker Status blocks) keep HAL "remembering"
+							// projects even after memory is wiped.
+							m.conversation.interrupt()
+							m.conversation = &halConversation{}
+							m.halThinking = false
+							m.addMsg("system", "", "All memory, specs, and worker state wiped.", nil)
 						} else if strings.HasPrefix(action, "forget:") {
 							proj := action[7:]
 							deleteMemory(proj)
 							go rebuildIndex()
+							m.orch.removeWorker(proj)
+							m.orch.removeWorker(proj + " (audit)")
+							delete(m.workerStatuses, proj)
+							delete(m.workerStatuses, proj+" (audit)")
+							delete(m.builtSpecs, proj)
 							m.addMsg("system", "", fmt.Sprintf("Memory for '%s' deleted.", proj), nil)
 						}
 					} else {
@@ -498,37 +566,42 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						}
 						return m, tea.Batch(cmds...)
 					case "inspect":
-						if cmd.arg != "" {
-							m.inspecting = cmd.arg
-							m.addMsg("system", "", fmt.Sprintf("Inspecting worker: %s (Esc to exit)", cmd.arg), nil)
-						} else {
-							names := m.orch.workerNames()
-							if len(names) == 0 {
-								m.addMsg("system", "", "No workers to inspect.", nil)
-							} else {
-								m.pickerActive = true
-								m.pickerTitle = "Select worker to inspect:"
-								m.pickerOptions = names
-								m.pickerCursor = 0
-								m.pickerAction = "inspect"
+						names := m.orch.workerNames()
+						if len(names) == 0 {
+							m.addMsg("system", "", "No workers to inspect.", nil)
+							return m, tea.Batch(cmds...)
+						}
+						if cmd.arg == "" {
+							// No name given — inspect the first/only worker.
+							m.inspecting = names[0]
+							m.chatScroll = 0
+							m.addMsg("system", "", fmt.Sprintf("Inspecting worker '%s'. Ctrl+W to cycle, Esc to exit.", m.inspecting), nil)
+							return m, tea.Batch(cmds...)
+						}
+						target := ""
+						for _, n := range names {
+							if strings.EqualFold(n, cmd.arg) {
+								target = n
+								break
 							}
+						}
+						if target == "" {
+							m.addMsg("system", "", fmt.Sprintf("Worker '%s' not found. Available: %s", cmd.arg, strings.Join(names, ", ")), nil)
+						} else {
+							m.inspecting = target
+							m.chatScroll = 0
+							m.addMsg("system", "", fmt.Sprintf("Inspecting worker '%s'. Ctrl+W to cycle, Esc to exit.", target), nil)
 						}
 						return m, tea.Batch(cmds...)
 					case "scan":
 						if cmd.arg != "" {
-							arg := cmd.arg
-							// Treat "/projectA" as relative "projectA" unless it looks like an absolute path
-							// (i.e., has more than one segment like /Users/... or /home/...)
-							if strings.HasPrefix(arg, "/") && !strings.Contains(arg[1:], "/") {
-								arg = arg[1:]
-							}
-							scanPath := resolvePath(arg)
+							scanPath := resolvePath(cmd.arg)
 							m.lastScanPath = scanPath
 							m.halThinking = true
 							m.thinkingFrame = 0
-							m.addMsg("system", "", fmt.Sprintf("Scanning repository: %s ...", scanPath), nil)
-							conv := m.conversation
-							cmds = append(cmds, scanAndSendToHAL(conv, scanPath, ""))
+							m.addMsg("system", "", fmt.Sprintf("Analyzing repository: %s ...", scanPath), nil)
+							prompt := fmt.Sprintf("Analyze the repository at %s thoroughly. Read the key files, understand the architecture, tech stack, data flow, and how everything connects. Explore until you fully understand the codebase, then give me a comprehensive overview. Store what you learn in memory.", scanPath)
+							cmds = append(cmds, sendToHAL(m.conversation, prompt))
 						} else {
 							m.addMsg("system", "", "Usage: /scan <path-to-repo>", nil)
 						}
@@ -569,8 +642,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					case "clear":
 						m.messages = nil
 						m.chatScroll = 0
+						m.addMsg("system", "", "Chat history cleared.", nil)
 						return m, tea.Batch(cmds...)
 					case "new":
+						m.conversation.interrupt()
 						m.conversation = &halConversation{}
 						m.messages = nil
 						m.chatScroll = 0
@@ -584,21 +659,23 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						return m, tea.Batch(cmds...)
 					case "model":
 						if cmd.arg != "" {
-							claudeModel = cmd.arg
-							m.addMsg("system", "", fmt.Sprintf("Model set to: %s", claudeModel), nil)
+							setClaudeModel(cmd.arg)
+							m.addMsg("system", "", fmt.Sprintf("Model set to: %s", getClaudeModel()), nil)
 						} else {
 							// Find current model cursor
 							cur := 0
+							curModel := getClaudeModel()
 							for i, entry := range claudeModelList {
-								if entry.id == claudeModel {
+								if entry.id == curModel {
 									cur = i
 									break
 								}
 							}
 							// Find current effort cursor
 							eCur := 1 // default to "medium"
+							curEffort := getThinkingBudget()
 							for i, e := range effortLevels {
-								if e == thinkingBudget {
+								if e == curEffort {
 									eCur = i
 									break
 								}
@@ -611,6 +688,37 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 							m.modelPickerSelected = -1
 							m.effortSelected = -1
 						}
+						return m, tea.Batch(cmds...)
+					case "voice":
+						cur := m.voice.getCurrentVoice()
+						names := make([]string, len(voiceModels))
+						for i, vm := range voiceModels {
+							mark := "  "
+							if i == cur {
+								mark = "✓ "
+							}
+							names[i] = mark + vm.display
+						}
+						m.pickerActive = true
+						m.pickerTitle = "Select voice:"
+						m.pickerOptions = names
+						m.pickerCursor = cur
+						m.pickerAction = "voice"
+						return m, tea.Batch(cmds...)
+					case "panel":
+						switch strings.ToLower(cmd.arg) {
+						case "on", "show":
+							m.showWorkerPanel = true
+						case "off", "hide":
+							m.showWorkerPanel = false
+						default:
+							m.showWorkerPanel = !m.showWorkerPanel
+						}
+						state := "hidden"
+						if m.showWorkerPanel {
+							state = "visible"
+						}
+						m.addMsg("system", "", fmt.Sprintf("Worker panel %s.", state), nil)
 						return m, tea.Batch(cmds...)
 					case "questions":
 						total := len(m.pendingQuestions)
@@ -633,13 +741,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						return m, tea.Batch(cmds...)
 					case "commands":
 						helpText := `Projects
-  /scan <path>        Scan & memorize a repo
+  /scan <path>        Analyze a repo (uses Claude Code)
   /discontinue        Remove a project
-  /inspect            View worker output
 
 Workers
   /questions          View & answer pending questions
-  Ctrl+W              Cycle worker inspection
+  /panel [on|off]     Toggle worker panel (left side)
+  /inspect <name>     View a worker's output
 
 Memory
   /memory             Browse stored memory
@@ -649,12 +757,15 @@ Memory
 
 Settings
   /model              Change model & thinking effort
+  /voice              Change voice
   /new                Start a fresh session
+  /clear              Clear chat history
   /commands           Show this help
 
 Keys
   Ctrl+B  Start build
   Ctrl+Y  Copy last HAL response
+  Ctrl+W  Cycle worker inspection
   Ctrl+Q  Quit`
 						m.addMsg("system", "", helpText, nil)
 						return m, tea.Batch(cmds...)
@@ -696,18 +807,10 @@ Keys
 						cmds = append(cmds, cmd)
 					}
 				} else {
-					// Auto-detect repo paths in natural language
-					if repoPath := detectRepoPath(text); repoPath != "" {
-						m.lastScanPath = repoPath
-						m.halThinking = true
-						m.thinkingFrame = 0
-						m.addMsg("system", "", fmt.Sprintf("Detected repo path: %s — scanning...", repoPath), nil)
-						cmds = append(cmds, scanAndSendToHAL(m.conversation, repoPath, text))
-					} else {
-						m.halThinking = true
-						m.thinkingFrame = 0
-						cmds = append(cmds, sendToHAL(m.conversation, text))
-					}
+					m.halThinking = true
+					m.thinkingFrame = 0
+					msg := text + m.orch.statusSummary()
+					cmds = append(cmds, sendToHAL(m.conversation, msg))
 				}
 			}
 			saveSession(&m)
@@ -715,6 +818,11 @@ Keys
 		}
 
 	case halResponseMsg:
+		if msg.conv != nil && msg.conv != m.conversation {
+			// Response from a conversation that has since been replaced
+			// (e.g. /new) — drop it without touching current state.
+			return m, tea.Batch(cmds...)
+		}
 		m.halThinking = false
 		m.lastSentText = "" // response received, no need to restore
 		if msg.err != nil {
@@ -735,22 +843,25 @@ Keys
 				m.voice.sayShort(firstSentence(displayText))
 			}
 
+			mems := extractAllMemories(msg.text)
+			ports := extractAllPortfolios(msg.text)
+
 			// Process memory tags (topic-based)
-			for _, mem := range extractAllMemories(msg.text) {
+			for _, mem := range mems {
 				if err := saveMemory(mem.project, mem.topic, mem.content); err == nil {
 					m.addMsg("system", "", fmt.Sprintf("Saved %s/%s to memory.", mem.project, mem.topic), nil)
 				}
 			}
 
 			// Process portfolio tags
-			for _, port := range extractAllPortfolios(msg.text) {
+			for _, port := range ports {
 				if err := savePortfolio(port.project, port.summary); err == nil {
 					m.addMsg("system", "", fmt.Sprintf("Updated portfolio: %s", port.project), nil)
 				}
 			}
 
 			// Rebuild vector index async after any saves
-			if len(extractAllMemories(msg.text)) > 0 || len(extractAllPortfolios(msg.text)) > 0 {
+			if len(mems) > 0 || len(ports) > 0 {
 				go rebuildIndex()
 			}
 
@@ -759,8 +870,14 @@ Keys
 				m = handleDiscontinue(m, projName)
 			}
 
-			if msg.specText != "" {
-				m = handleNewSpec(m, msg.specText)
+			// Process project path tags
+			if pp := extractProjectPath(msg.text); pp != "" {
+				m.lastScanPath = pp
+				m.addMsg("system", "", fmt.Sprintf("Project path set to: %s", pp), nil)
+			}
+
+			for _, spec := range msg.specTexts {
+				m = handleNewSpec(m, spec)
 			}
 			if msg.startBuild {
 				var cmd tea.Cmd
@@ -772,16 +889,64 @@ Keys
 			saveSession(&m)
 		}
 
+	case voiceSwitchedMsg:
+		m.addMsg("system", "", msg.result, nil)
+		m.voice.sayShort("Voice activated.")
+		saveSession(&m)
+
+	case voiceInitDoneMsg:
+		// Voice status (ephemeral — not saved to session)
+		switch msg.status {
+		case voiceReady:
+			m.addMsg("ephemeral", "", "Voice model loaded (Piper TTS).", nil)
+		case voiceFallback:
+			m.addMsg("ephemeral", "", "Voice model failed — falling back to macOS say.", nil)
+		}
+
 	case workerStatusMsg:
 		m.workerStatuses[msg.name] = msg.status
 		switch msg.status {
 		case statusCompleted:
 			w := m.orch.getWorker(msg.name)
 			if w != nil && w.isAudit {
-				// Audit worker completed — mark parent as done
-				m.addMsg("system", "", fmt.Sprintf("Security audit for '%s' passed.", w.parentName), nil)
-				m.workerStatuses[w.parentName] = statusDone
-				m.voice.sayShort(w.parentName + " audit complete.")
+				// Audit worker completed — check its verdict before marking
+				// the parent as done. An explicit CRITICAL: prefix means the
+				// auditor found unfixable issues.
+				parentName := w.parentName
+				w.mu.Lock()
+				finalText := w.finalText
+				w.mu.Unlock()
+				if strings.HasPrefix(strings.TrimSpace(finalText), "CRITICAL:") {
+					m.addMsg("system", "", fmt.Sprintf("Security audit for '%s' found CRITICAL issues:\n%s", parentName, strings.TrimSpace(finalText)), nil)
+					m.voice.sayShort(parentName + " audit found critical issues.")
+					// Keep both workers around (like the statusFailed audit
+					// branch) so the audit outputLog stays inspectable.
+					m.workerStatuses[parentName] = statusAuditFailed
+				} else {
+					m.addMsg("system", "", fmt.Sprintf("Security audit for '%s' passed.", parentName), nil)
+					m.voice.sayShort(parentName + " audit complete.")
+
+					// Record completion so Ctrl+B / <start_build/> doesn't
+					// re-dispatch this project. Persisted via session.
+					if m.builtSpecs == nil {
+						m.builtSpecs = make(map[string]bool)
+					}
+					m.builtSpecs[parentName] = true
+
+					// Record completion in project memory so HAL can recall it
+					// without us keeping the worker around.
+					completion := fmt.Sprintf("Build completed on %s. Security audit passed.", time.Now().Format("2006-01-02 15:04"))
+					if err := saveMemory(parentName, "notes", completion); err == nil {
+						go rebuildIndex()
+					}
+
+					// Auto-remove completed worker + audit from orchestrator state
+					// so they don't clutter HAL's context via statusSummary.
+					m.orch.removeWorker(parentName)
+					m.orch.removeWorker(msg.name)
+					delete(m.workerStatuses, parentName)
+					delete(m.workerStatuses, msg.name)
+				}
 			} else if w != nil && !w.isAudit {
 				// Build worker completed — spawn security audit
 				m.addMsg("system", "", fmt.Sprintf("Worker '%s' completed. Starting security audit...", msg.name), nil)
@@ -841,7 +1006,7 @@ Keys
 
 	// Pre-resize textarea before it processes the newline keypress,
 	// so the viewport is tall enough and doesn't scroll away from line 1.
-	if kp, ok := msg.(tea.KeyPressMsg); ok && kp.String() == "shift+enter" {
+	if kp, ok := msg.(tea.KeyPressMsg); ok && (kp.String() == "shift+enter" || kp.String() == "ctrl+j") {
 		newH := max(3, min(m.input.LineCount()+1, m.height/2))
 		if newH != m.input.Height() {
 			m.input.SetHeight(newH)
@@ -865,109 +1030,67 @@ Keys
 // ── Command helpers ─────────────────────────────────────────
 
 // resolveSearchLoops runs up to 3 RAG search iterations if HAL requests them.
-func resolveSearchLoops(conv *halConversation, response string) (string, error) {
+func resolveSearchLoops(conv *halConversation, gen uint64, response string) (string, error) {
+	full := response
 	for i := 0; i < 3; i++ {
 		query := extractSearch(response)
 		if query == "" {
 			break
 		}
 		results := runRAGSearch(query)
-		var err error
-		response, err = conv.send(results)
+		next, err := conv.send(gen, results)
 		if err != nil {
-			return response, err
+			return full, err
 		}
+		// Keep tags/prose from earlier turns; strip their voice tags so
+		// extractVoice speaks the final turn's voice line.
+		full = strings.TrimSpace(voiceTagRe.ReplaceAllString(full, "")) + "\n\n" + next
+		response = next
 	}
-	return stripSearchTags(response), nil
+	return stripSearchTags(full), nil
 }
 
 func sendToHAL(conv *halConversation, text string) tea.Cmd {
 	return func() tea.Msg {
-		response, err := conv.send(text)
+		gen := conv.generation()
+		response, err := conv.send(gen, text)
 		if err != nil {
-			return halResponseMsg{err: err}
+			return halResponseMsg{err: err, conv: conv}
 		}
-		response, err = resolveSearchLoops(conv, response)
+		response, err = resolveSearchLoops(conv, gen, response)
 		if err != nil {
-			return halResponseMsg{err: err}
+			return halResponseMsg{err: err, conv: conv}
+		}
+		if conv.generation() != gen {
+			return halResponseMsg{err: errInterrupted, conv: conv}
 		}
 		return halResponseMsg{
 			text:       response,
-			specText:   conv.extractSpec(response),
+			specTexts:  conv.extractAllSpecs(response),
 			startBuild: conv.checkStartBuild(response),
+			conv:       conv,
 		}
 	}
-}
-
-func scanAndSendToHAL(conv *halConversation, repoPath, userText string) tea.Cmd {
-	return func() tea.Msg {
-		analysis, err := scanRepo(repoPath)
-		if err != nil {
-			return halResponseMsg{err: fmt.Errorf("scan failed: %w", err)}
-		}
-
-		// Derive project name from directory name
-		projName := filepath.Base(repoPath)
-
-		// Store the comprehensive scan as memory immediately
-		saveMemory(projName, "overview", fmt.Sprintf("Repository at: %s\nScanned automatically via /scan.\n\n%s", repoPath, extractSection(analysis, "Directory Structure")))
-		saveMemory(projName, "architecture", extractSection(analysis, "Source File Samples"))
-		saveMemory(projName, "tech-stack", extractSection(analysis, "package.json")+"\n"+extractSection(analysis, "go.mod")+"\n"+extractSection(analysis, "Cargo.toml")+"\n"+extractSection(analysis, "pyproject.toml")+"\n"+extractSection(analysis, "requirements.txt"))
-		saveMemory(projName, "notes", extractSection(analysis, "Git Repository")+"\n"+extractSection(analysis, "README.md")+"\n"+extractSection(analysis, "CLAUDE.md"))
-
-		// Update portfolio
-		savePortfolio(projName, fmt.Sprintf("Project at %s (scanned)", repoPath))
-
-		// Rebuild RAG index in background
-		go rebuildIndex()
-
-		var prompt strings.Builder
-		prompt.WriteString("I'm pointing you at an existing repository. Here's what's in it:\n\n")
-		prompt.WriteString(analysis)
-		prompt.WriteString("\n\n")
-		prompt.WriteString("I've already stored all the scan data into structured memory (overview, architecture, tech-stack, notes) and the RAG index.\n\n")
-		if userText != "" {
-			prompt.WriteString("User's message: ")
-			prompt.WriteString(userText)
-		} else {
-			prompt.WriteString("Analyze this project comprehensively. Tell me what you see — tech stack, architecture patterns, existing progress, and current state. Then ask me focused questions about what I want to do next.")
-		}
-
-		response, err := conv.send(prompt.String())
-		if err != nil {
-			return halResponseMsg{err: err}
-		}
-		response, err = resolveSearchLoops(conv, response)
-		if err != nil {
-			return halResponseMsg{err: err}
-		}
-		return halResponseMsg{
-			text:       response,
-			specText:   conv.extractSpec(response),
-			startBuild: conv.checkStartBuild(response),
-		}
-	}
-}
-
-// extractSection pulls a section from the scan analysis by heading
-func extractSection(analysis, heading string) string {
-	marker := "## " + heading
-	start := strings.Index(analysis, marker)
-	if start < 0 {
-		return ""
-	}
-	rest := analysis[start+len(marker):]
-	// Find next ## heading
-	end := strings.Index(rest, "\n## ")
-	if end < 0 {
-		return strings.TrimSpace(rest)
-	}
-	return strings.TrimSpace(rest[:end])
 }
 
 func handleQuestionAnswer(m model, text string) (model, tea.Cmd) {
 	q := m.currentQuestion
 	if q == nil {
+		return m, nil
+	}
+
+	// The worker may have been removed (e.g. /discontinue) while the
+	// question was still displayed — discard it instead of pretending
+	// the answer was delivered.
+	if m.orch.getWorker(q.name) == nil {
+		m.addMsg("system", "", fmt.Sprintf("Worker '%s' no longer exists; question discarded.", q.name), nil)
+		m.currentQuestion = nil
+		if len(m.pendingQuestions) > 0 {
+			next := m.pendingQuestions[0]
+			m.pendingQuestions = m.pendingQuestions[1:]
+			m.currentQuestion = &next
+			m.addMsg("question", next.name, next.text, next.options)
+		}
 		return m, nil
 	}
 
@@ -1004,8 +1127,8 @@ func handleNewSpec(m model, specText string) model {
 			name = strings.TrimSpace(strings.TrimLeft(line, "#"))
 			break
 		} else if line != "" && !strings.HasPrefix(line, "-") {
-			if len(line) > 60 {
-				name = line[:60]
+			if r := []rune(line); len(r) > 60 {
+				name = string(r[:60])
 			} else {
 				name = line
 			}
@@ -1013,12 +1136,33 @@ func handleNewSpec(m model, specText string) model {
 		}
 	}
 
+	// De-duplicate against existing projects — worker maps, statuses, and
+	// builtSpecs are all keyed by name, so a collision would silently block
+	// the second project from ever building.
+	taken := make(map[string]bool)
+	for _, s := range m.projectSpecs {
+		taken[s.name] = true
+	}
+	for n := range m.builtSpecs {
+		taken[n] = true
+	}
+	if taken[name] {
+		base := name
+		for i := 2; ; i++ {
+			candidate := fmt.Sprintf("%s %d", base, i)
+			if !taken[candidate] {
+				name = candidate
+				break
+			}
+		}
+	}
+
 	desc := ""
 	for i, line := range strings.Split(specText, "\n") {
 		line = strings.TrimSpace(line)
 		if line != "" && !strings.HasPrefix(line, "#") && i > 0 {
-			if len(line) > 200 {
-				desc = line[:200]
+			if r := []rune(line); len(r) > 200 {
+				desc = string(r[:200])
 			} else {
 				desc = line
 			}
@@ -1027,12 +1171,7 @@ func handleNewSpec(m model, specText string) model {
 	}
 
 	// Strict ASCII-only sanitization for path safety
-	re := regexp.MustCompile(`[^a-z0-9\-]`)
-	safeName := re.ReplaceAllString(strings.ToLower(strings.TrimSpace(name)), "-")
-	if safeName == "" || safeName == "-" {
-		safeName = "project"
-	}
-	safeName = filepath.Base(safeName) // strip any path separators
+	safeName := sanitizeProjectName(name)
 
 	// Use scanned repo path if available (from /scan), otherwise create under working dir
 	var repoPath string
@@ -1040,7 +1179,7 @@ func handleNewSpec(m model, specText string) model {
 		repoPath = m.lastScanPath
 		m.lastScanPath = ""
 	} else {
-		repoPath = filepath.Join(filepath.Dir(specsDir), safeName)
+		repoPath = filepath.Join(baseDir, safeName)
 	}
 
 	filePath, err := saveSpec(name, desc, repoPath, specText)
@@ -1060,28 +1199,55 @@ func handleNewSpec(m model, specText string) model {
 }
 
 func handleStartBuild(m model) (model, tea.Cmd) {
-	if m.buildStarted {
-		m.addMsg("system", "", "Build already in progress.", nil)
-		return m, nil
-	}
 	if len(m.projectSpecs) == 0 {
 		m.addMsg("system", "", "No project specs defined yet.", nil)
 		return m, nil
 	}
 
-	m.buildStarted = true
-	m.orch.masterSpec = buildMasterSpec(m.projectSpecs)
-
-	m.addMsg("hal", "", fmt.Sprintf("Initiating build sequence for %d project(s). All workers deployed.", len(m.projectSpecs)), nil)
-	m.lastHALSpoke = time.Now()
-	m.voice.sayShort("Initiating build sequence.")
-
+	// Only dispatch workers for specs that don't already have one AND
+	// haven't already been built. This lets the user add new projects over
+	// time without re-running completed builds or being blocked by a
+	// sticky flag.
+	var newlyAdded []string
+	var skippedBuilt []string
 	for i := range m.projectSpecs {
 		spec := &m.projectSpecs[i]
+		if m.builtSpecs[spec.name] {
+			skippedBuilt = append(skippedBuilt, spec.name)
+			continue
+		}
+		if existing := m.orch.getWorker(spec.name); existing != nil {
+			st := m.workerStatuses[spec.name]
+			if st != statusFailed && st != statusAuditFailed {
+				continue
+			}
+			// Terminal failure: clear the dead worker (and its audit twin) so
+			// the spec can be re-dispatched.
+			m.orch.removeWorker(spec.name)
+			m.orch.removeWorker(spec.name + " (audit)")
+			delete(m.workerStatuses, spec.name+" (audit)")
+		}
 		spec.repoPath = prepareRepo(spec.repoPath, spec.name)
 		m.orch.addWorker(spec.name, spec.repoPath, spec.specText)
 		m.workerStatuses[spec.name] = statusPending
+		newlyAdded = append(newlyAdded, spec.name)
 	}
+
+	if len(newlyAdded) == 0 {
+		if len(skippedBuilt) > 0 {
+			m.addMsg("system", "", fmt.Sprintf("Nothing to build. Already completed: %s. Use /discontinue to rebuild.", strings.Join(skippedBuilt, ", ")), nil)
+		} else {
+			m.addMsg("system", "", "All project specs already have workers running.", nil)
+		}
+		return m, nil
+	}
+
+	m.buildStarted = true
+	m.orch.setMasterSpec(buildMasterSpec(m.projectSpecs))
+
+	m.addMsg("hal", "", fmt.Sprintf("Initiating build sequence for %d project(s): %s.", len(newlyAdded), strings.Join(newlyAdded, ", ")), nil)
+	m.lastHALSpoke = time.Now()
+	m.voice.sayShort("Initiating build sequence.")
 
 	saveSession(&m)
 
@@ -1103,8 +1269,8 @@ func firstSentence(text string) string {
 			}
 		}
 	}
-	if len(text) > 80 {
-		return text[:80]
+	if r := []rune(text); len(r) > 80 {
+		return string(r[:80])
 	}
 	return text
 }
@@ -1141,11 +1307,32 @@ func handleDiscontinue(m model, projectName string) model {
 	spec := m.projectSpecs[found]
 	m.projectSpecs = append(m.projectSpecs[:found], m.projectSpecs[found+1:]...)
 
-	// Remove worker and audit worker
+	// Remove worker, audit worker, and built flag
 	delete(m.workerStatuses, spec.name)
 	delete(m.workerStatuses, spec.name+" (audit)")
 	m.orch.removeWorker(spec.name)
 	m.orch.removeWorker(spec.name + " (audit)")
+	delete(m.builtSpecs, spec.name)
+
+	// Clear stale question state for the removed workers so an answer
+	// isn't silently swallowed by a worker that no longer exists.
+	auditName := spec.name + " (audit)"
+	if m.currentQuestion != nil && (m.currentQuestion.name == spec.name || m.currentQuestion.name == auditName) {
+		m.currentQuestion = nil
+	}
+	kept := m.pendingQuestions[:0]
+	for _, pq := range m.pendingQuestions {
+		if pq.name != spec.name && pq.name != auditName {
+			kept = append(kept, pq)
+		}
+	}
+	m.pendingQuestions = kept
+	if m.currentQuestion == nil && len(m.pendingQuestions) > 0 {
+		q := m.pendingQuestions[0]
+		m.pendingQuestions = m.pendingQuestions[1:]
+		m.currentQuestion = &q
+		m.addMsg("question", q.name, q.text, q.options)
+	}
 
 	// Remove spec file (but not the repo directory)
 	if spec.filePath != "" {
@@ -1208,11 +1395,11 @@ func handleModelPickerConfirm(m model) model {
 	}
 	entry := claudeModelList[modelIdx]
 	effort := effortLevels[effortIdx]
-	claudeModel = entry.id
+	setClaudeModel(entry.id)
 	if effort == "medium" {
-		thinkingBudget = ""
+		setThinkingBudget("")
 	} else {
-		thinkingBudget = effort
+		setThinkingBudget(effort)
 	}
 	m.addMsg("system", "", fmt.Sprintf("Model: %s · Effort: %s", entry.display, effort), nil)
 	return m
@@ -1226,13 +1413,11 @@ func projectNames(specs []projectSpec) []string {
 	return names
 }
 
-func handlePickerSelect(m model, action, selected string) model {
+func handlePickerSelect(m model, action, selected string) (model, tea.Cmd) {
+	var cmd tea.Cmd
 	switch action {
 	case "discontinue":
 		m = handleDiscontinue(m, selected)
-	case "inspect":
-		m.inspecting = selected
-		m.addMsg("system", "", fmt.Sprintf("Inspecting worker: %s (Esc to exit)", selected), nil)
 	case "memory":
 		// First selection: project → show topics picker
 		topics := listProjectTopics(selected)
@@ -1244,6 +1429,20 @@ func handlePickerSelect(m model, action, selected string) model {
 			m.pickerOptions = topics
 			m.pickerCursor = 0
 			m.pickerAction = "memory-topic:" + selected
+		}
+	case "voice":
+		for i, vm := range voiceModels {
+			if strings.Contains(selected, vm.display) {
+				// Run the (potentially downloading) voice switch off the Update
+				// goroutine so network I/O never freezes the TUI. switchVoice no
+				// longer holds v.mu during downloads, so sayAsync stays responsive.
+				idx := i
+				voice := m.voice
+				cmd = func() tea.Msg {
+					return voiceSwitchedMsg{result: voice.switchVoice(idx)}
+				}
+				break
+			}
 		}
 	case "forget":
 		if selected == "── all ──" {
@@ -1262,5 +1461,5 @@ func handlePickerSelect(m model, action, selected string) model {
 			m.addMsg("system", "", fmt.Sprintf("── %s / %s ──\n%s", project, selected, content), nil)
 		}
 	}
-	return m
+	return m, cmd
 }

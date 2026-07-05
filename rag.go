@@ -17,12 +17,13 @@ import (
 // ── Data structures ─────────────────────────────────────────
 
 type Chunk struct {
-	ID       string             `json:"id"`
-	Project  string             `json:"project"`
-	Topic    string             `json:"topic"`
-	Text     string             `json:"text"`
-	FilePath string             `json:"file_path"`
-	Vector   map[int]float64    `json:"vector"` // sparse TF-IDF vector
+	ID       string          `json:"id"`
+	Project  string          `json:"project"`
+	Topic    string          `json:"topic"`
+	Text     string          `json:"text"`
+	FilePath string          `json:"file_path"`
+	Vector   map[int]float64 `json:"vector"` // sparse TF-IDF vector
+	Norm     float64         `json:"norm"`   // cached L2 magnitude of Vector
 }
 
 type VectorIndex struct {
@@ -133,11 +134,11 @@ func chunkText(text string, wordsPerChunk, overlap int) []string {
 
 // ── TF-IDF ──────────────────────────────────────────────────
 
-func buildVocabulary(chunks []Chunk) map[string]int {
+func buildVocabulary(tokensPerChunk [][]string) map[string]int {
 	vocab := make(map[string]int)
 	idx := 0
-	for _, c := range chunks {
-		for _, t := range tokenize(c.Text) {
+	for _, tokens := range tokensPerChunk {
+		for _, t := range tokens {
 			if _, ok := vocab[t]; !ok {
 				vocab[t] = idx
 				idx++
@@ -147,21 +148,21 @@ func buildVocabulary(chunks []Chunk) map[string]int {
 	return vocab
 }
 
-func computeIDF(chunks []Chunk, vocab map[string]int) map[string]float64 {
+func computeIDF(tokensPerChunk [][]string, vocab map[string]int) map[string]float64 {
 	df := make(map[string]int)
-	for _, c := range chunks {
+	for _, tokens := range tokensPerChunk {
 		seen := make(map[string]bool)
-		for _, t := range tokenize(c.Text) {
+		for _, t := range tokens {
 			if !seen[t] {
 				df[t]++
 				seen[t] = true
 			}
 		}
 	}
-	n := float64(len(chunks))
+	n := float64(len(tokensPerChunk))
 	idf := make(map[string]float64, len(vocab))
 	for term := range vocab {
-		idf[term] = math.Log(n / (1.0 + float64(df[term])))
+		idf[term] = math.Log((1.0+n)/(1.0+float64(df[term]))) + 1.0
 	}
 	return idf
 }
@@ -184,21 +185,30 @@ func vectorize(tokens []string, vocab map[string]int, idf map[string]float64) ma
 	return vec
 }
 
-func cosineSimilarity(a, b map[int]float64) float64 {
+// vectorNorm returns the L2 magnitude of a sparse vector.
+func vectorNorm(v map[int]float64) float64 {
+	var sum float64
+	for _, x := range v {
+		sum += x * x
+	}
+	return math.Sqrt(sum)
+}
+
+// cosineSimilarity computes cosine similarity between query vector a and
+// chunk vector b. bNorm is the precomputed L2 magnitude of b (Chunk.Norm),
+// avoiding a per-call recomputation of b's magnitude.
+func cosineSimilarity(a, b map[int]float64, bNorm float64) float64 {
 	if len(a) == 0 || len(b) == 0 {
 		return 0
 	}
-	var dot, magA, magB float64
+	var dot, magA float64
 	for k, v := range a {
 		magA += v * v
 		if bv, ok := b[k]; ok {
 			dot += v * bv
 		}
 	}
-	for _, v := range b {
-		magB += v * v
-	}
-	denom := math.Sqrt(magA) * math.Sqrt(magB)
+	denom := math.Sqrt(magA) * bNorm
 	if denom < 1e-9 {
 		return 0
 	}
@@ -207,10 +217,10 @@ func cosineSimilarity(a, b map[int]float64) float64 {
 
 // ── Index building ──────────────────────────────────────────
 
-func BuildIndex() (*VectorIndex, error) {
-	indexMu.Lock()
-	defer indexMu.Unlock()
-
+// gatherChunks walks memoryDir once, reading and md5-hashing every .md file
+// and splitting it into chunks. Both the staleness check and index building
+// reuse this result so files are read/hashed only once per rebuild.
+func gatherChunks() ([]Chunk, map[string]string, error) {
 	var chunks []Chunk
 	hashes := make(map[string]string)
 
@@ -251,10 +261,13 @@ func BuildIndex() (*VectorIndex, error) {
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
+	return chunks, hashes, err
+}
 
+// buildIndexFromChunks computes the TF-IDF model for pre-gathered chunks,
+// caches each chunk's vector norm, persists the index, and returns it.
+// Callers must hold indexMu.
+func buildIndexFromChunks(chunks []Chunk, hashes map[string]string) *VectorIndex {
 	if len(chunks) == 0 {
 		return &VectorIndex{
 			Chunks:     chunks,
@@ -262,15 +275,18 @@ func BuildIndex() (*VectorIndex, error) {
 			IDF:        make(map[string]float64),
 			FileHashes: hashes,
 			BuildTime:  time.Now().Format(time.RFC3339),
-		}, nil
+		}
 	}
 
-	vocab := buildVocabulary(chunks)
-	idf := computeIDF(chunks, vocab)
-
+	tokensPerChunk := make([][]string, len(chunks))
 	for i := range chunks {
-		tokens := tokenize(chunks[i].Text)
-		chunks[i].Vector = vectorize(tokens, vocab, idf)
+		tokensPerChunk[i] = tokenize(chunks[i].Text)
+	}
+	vocab := buildVocabulary(tokensPerChunk)
+	idf := computeIDF(tokensPerChunk, vocab)
+	for i := range chunks {
+		chunks[i].Vector = vectorize(tokensPerChunk[i], vocab, idf)
+		chunks[i].Norm = vectorNorm(chunks[i].Vector)
 	}
 
 	idx := &VectorIndex{
@@ -282,8 +298,21 @@ func BuildIndex() (*VectorIndex, error) {
 		FileHashes: hashes,
 	}
 
-	SaveIndex(idx)
-	return idx, nil
+	if err := SaveIndex(idx); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: failed to persist RAG index: %v\n", err)
+	}
+	return idx
+}
+
+func BuildIndex() (*VectorIndex, error) {
+	indexMu.Lock()
+	defer indexMu.Unlock()
+
+	chunks, hashes, err := gatherChunks()
+	if err != nil {
+		return nil, err
+	}
+	return buildIndexFromChunks(chunks, hashes), nil
 }
 
 func Search(index *VectorIndex, query string, topK int) []SearchResult {
@@ -298,8 +327,14 @@ func Search(index *VectorIndex, query string, topK int) []SearchResult {
 	}
 
 	results := make([]SearchResult, 0, len(index.Chunks))
-	for _, c := range index.Chunks {
-		score := cosineSimilarity(qVec, c.Vector)
+	for i := range index.Chunks {
+		c := index.Chunks[i]
+		// Backfill Norm for indexes saved before Norm was persisted.
+		if c.Norm == 0 {
+			c.Norm = vectorNorm(c.Vector)
+			index.Chunks[i].Norm = c.Norm
+		}
+		score := cosineSimilarity(qVec, c.Vector, c.Norm)
 		if score > 0.01 {
 			results = append(results, SearchResult{Chunk: c, Score: score})
 		}
@@ -322,7 +357,11 @@ func SaveIndex(index *VectorIndex) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(indexFile, data, 0o644)
+	tmp := indexFile + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, indexFile)
 }
 
 func LoadIndex() (*VectorIndex, error) {
@@ -334,28 +373,18 @@ func LoadIndex() (*VectorIndex, error) {
 	if err := json.Unmarshal(data, &idx); err != nil {
 		return nil, err
 	}
+	// Backfill cached norms for indexes persisted before Norm existed.
+	for i := range idx.Chunks {
+		if idx.Chunks[i].Norm == 0 {
+			idx.Chunks[i].Norm = vectorNorm(idx.Chunks[i].Vector)
+		}
+	}
 	return &idx, nil
 }
 
-func NeedsRebuild() bool {
-	idx, err := LoadIndex()
-	if err != nil {
-		return true
-	}
-
-	currentHashes := make(map[string]string)
-	filepath.Walk(memoryDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() || !strings.HasSuffix(path, ".md") {
-			return nil
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return nil
-		}
-		currentHashes[path] = fmt.Sprintf("%x", md5.Sum(data))
-		return nil
-	})
-
+// indexIsStale reports whether the already-loaded index is stale relative to
+// the given current file hashes.
+func indexIsStale(idx *VectorIndex, currentHashes map[string]string) bool {
 	if len(currentHashes) != len(idx.FileHashes) {
 		return true
 	}
@@ -375,16 +404,28 @@ func rebuildIndex() {
 
 func runRAGSearch(query string) string {
 	var idx *VectorIndex
-	var err error
-	if NeedsRebuild() {
-		idx, err = BuildIndex()
-	} else {
-		idx, err = LoadIndex()
+
+	// Walk + read + hash the corpus exactly once for this request.
+	chunks, hashes, gerr := gatherChunks()
+
+	if gerr == nil {
+		if loaded, err := LoadIndex(); err == nil && !indexIsStale(loaded, hashes) {
+			idx = loaded
+		}
 	}
-	if err != nil || idx == nil {
-		idx, err = BuildIndex()
-		if err != nil {
-			return "[Search failed: could not build index]"
+
+	if idx == nil {
+		if gerr == nil {
+			// Reuse the already-gathered chunks/hashes; no second read.
+			indexMu.Lock()
+			idx = buildIndexFromChunks(chunks, hashes)
+			indexMu.Unlock()
+		} else {
+			var err error
+			idx, err = BuildIndex()
+			if err != nil {
+				return "[Search failed: could not build index]"
+			}
 		}
 	}
 
@@ -399,7 +440,7 @@ func runRAGSearch(query string) string {
 		sb.WriteString(fmt.Sprintf("\n--- [%s] (score: %.2f) ---\n", r.Chunk.ID, r.Score))
 		text := r.Chunk.Text
 		if len(text) > 800 {
-			text = text[:800] + "..."
+			text = truncAt(text, 800) + "..."
 		}
 		sb.WriteString(text)
 		sb.WriteByte('\n')

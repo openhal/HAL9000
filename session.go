@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"time"
 )
@@ -14,12 +15,14 @@ type chatMessageData struct {
 }
 
 type sessionData struct {
-	HALSessionID string               `json:"hal_session_id"`
-	BuildStarted bool                 `json:"build_started"`
-	Projects     []projectSessionData `json:"projects"`
-	Workers      []workerSessionData  `json:"workers"`
-	Messages     []chatMessageData    `json:"messages,omitempty"`
-	SavedAt      string               `json:"saved_at"`
+	HALSessionID    string               `json:"hal_session_id"`
+	BuildStarted    bool                 `json:"build_started"`
+	Projects        []projectSessionData `json:"projects"`
+	Workers         []workerSessionData  `json:"workers"`
+	Messages        []chatMessageData    `json:"messages,omitempty"`
+	ShowWorkerPanel *bool                `json:"show_worker_panel,omitempty"`
+	BuiltSpecs      []string             `json:"built_specs,omitempty"`
+	SavedAt         string               `json:"saved_at"`
 }
 
 type projectSessionData struct {
@@ -38,10 +41,17 @@ type workerSessionData struct {
 }
 
 func saveSession(m *model) {
+	showPanel := m.showWorkerPanel
+	var built []string
+	for name := range m.builtSpecs {
+		built = append(built, name)
+	}
 	sd := sessionData{
-		HALSessionID: m.conversation.getSessionID(),
-		BuildStarted: m.buildStarted,
-		SavedAt:      time.Now().Format(time.RFC3339),
+		HALSessionID:    m.conversation.getSessionID(),
+		BuildStarted:    m.buildStarted,
+		ShowWorkerPanel: &showPanel,
+		BuiltSpecs:      built,
+		SavedAt:         time.Now().Format(time.RFC3339),
 	}
 
 	// Save chat messages (cap to last maxMessages)
@@ -50,6 +60,9 @@ func saveSession(m *model) {
 		msgs = msgs[len(msgs)-maxMessages:]
 	}
 	for _, msg := range msgs {
+		if msg.role == "ephemeral" {
+			continue
+		}
 		sd.Messages = append(sd.Messages, chatMessageData{
 			Role:    msg.role,
 			Name:    msg.name,
@@ -70,6 +83,13 @@ func saveSession(m *model) {
 	m.orch.mu.RLock()
 	for _, w := range m.orch.workers {
 		w.mu.Lock()
+		// Skip terminal states — restoring a completed/failed worker on
+		// relaunch puts stale entries back into HAL's statusSummary.
+		switch w.status {
+		case statusCompleted, statusFailed, statusAuditFailed:
+			w.mu.Unlock()
+			continue
+		}
 		sd.Workers = append(sd.Workers, workerSessionData{
 			Name:      w.name,
 			RepoPath:  w.repoPath,
@@ -85,39 +105,28 @@ func saveSession(m *model) {
 	if err != nil {
 		return
 	}
-	os.WriteFile(sessionFile, data, 0o644)
+	tmp := sessionFile + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not save session: %v\n", err)
+		return
+	}
+	if err := os.Rename(tmp, sessionFile); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not save session: %v\n", err)
+	}
 }
 
-func loadSession() *sessionData {
+// loadSession returns the saved session, plus a bool indicating the file
+// existed but was corrupt (in which case the bytes are preserved aside).
+func loadSession() (*sessionData, bool) {
 	data, err := os.ReadFile(sessionFile)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	var sd sessionData
 	if err := json.Unmarshal(data, &sd); err != nil {
-		return nil
+		// Preserve the corrupt file for possible manual recovery.
+		_ = os.Rename(sessionFile, sessionFile+".corrupt")
+		return nil, true
 	}
-	return &sd
-}
-
-func statusFromString(s string) workerStatus {
-	switch s {
-	case "pending":
-		return statusPending
-	case "running":
-		return statusRunning
-	case "waiting":
-		return statusWaiting
-	case "completed":
-		return statusCompleted
-	case "auditing":
-		return statusAuditing
-	case "done":
-		return statusDone
-	case "failed":
-		return statusFailed
-	case "audit_failed":
-		return statusAuditFailed
-	}
-	return statusPending
+	return &sd, false
 }

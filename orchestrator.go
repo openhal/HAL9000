@@ -11,7 +11,19 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
+
+// truncAt truncates s to at most n bytes without splitting a UTF-8 rune.
+func truncAt(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
 
 type workerStatus int
 
@@ -21,7 +33,6 @@ const (
 	statusWaiting
 	statusCompleted
 	statusAuditing
-	statusDone
 	statusFailed
 	statusAuditFailed
 )
@@ -38,8 +49,6 @@ func (s workerStatus) String() string {
 		return "completed"
 	case statusAuditing:
 		return "auditing"
-	case statusDone:
-		return "done"
 	case statusFailed:
 		return "failed"
 	case statusAuditFailed:
@@ -61,6 +70,7 @@ type workerState struct {
 	lastActivity string // short summary of what the worker is doing
 	isAudit      bool
 	parentName   string
+	finalText    string // final assistant text from the last run (guarded by mu)
 }
 
 type workerQuestion struct {
@@ -116,6 +126,11 @@ func (o *orchestrator) startAll() {
 	for _, w := range o.workers {
 		w.mu.Lock()
 		pending := w.status == statusPending
+		if pending {
+			// Claim the worker atomically so a concurrent startAll cannot
+			// spawn a duplicate runWorker for the same pending worker.
+			w.status = statusRunning
+		}
 		w.mu.Unlock()
 		if pending {
 			go o.runWorker(w)
@@ -142,9 +157,13 @@ func (o *orchestrator) setStatus(w *workerState, status workerStatus) {
 	w.mu.Lock()
 	w.status = status
 	w.mu.Unlock()
+	// Blocking send so terminal statuses (completed/failed) are never dropped,
+	// which would stall the build->audit->done pipeline. w.mu is already
+	// released above, so this holds no lock. ctx.Done (triggered by o.cancel
+	// on the only quit path) guarantees this cannot block forever.
 	select {
 	case o.statusCh <- workerStatusMsg{name: w.name, status: status}:
-	default:
+	case <-o.ctx.Done():
 	}
 }
 
@@ -184,7 +203,7 @@ func extractActivity(text string) string {
 		if strings.HasPrefix(text, prefix) {
 			line := strings.SplitN(text, "\n", 2)[0]
 			if len(line) > 50 {
-				line = line[:47] + "..."
+				line = truncAt(line, 47) + "..."
 			}
 			return line
 		}
@@ -251,6 +270,58 @@ func (o *orchestrator) removeWorker(name string) {
 	delete(o.workers, name)
 }
 
+func (o *orchestrator) statusSummary() string {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	if len(o.workers) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString("\n\n[Worker Status]\n")
+	for _, w := range o.workers {
+		w.mu.Lock()
+		name := w.name
+		status := w.status.String()
+		activity := w.lastActivity
+		spec := w.spec
+		outputLen := len(w.outputLog)
+		var recentOutput string
+		if len(w.outputLog) > 0 {
+			start := len(w.outputLog) - 5
+			if start < 0 {
+				start = 0
+			}
+			recentOutput = strings.Join(w.outputLog[start:], "")
+		}
+		w.mu.Unlock()
+
+		specSummary := spec
+		if len(specSummary) > 200 {
+			specSummary = truncAt(specSummary, 200) + "..."
+		}
+
+		sb.WriteString(fmt.Sprintf("- %s: %s (%d output lines)\n", name, status, outputLen))
+		if specSummary != "" {
+			sb.WriteString(fmt.Sprintf("  Spec: %s\n", specSummary))
+		}
+		if activity != "" {
+			sb.WriteString(fmt.Sprintf("  Current: %s\n", activity))
+		}
+		if recentOutput != "" && len(recentOutput) > 0 {
+			recent := recentOutput
+			if len(recent) > 300 {
+				start := len(recent) - 300
+				for start < len(recent) && !utf8.RuneStart(recent[start]) {
+					start++
+				}
+				recent = recent[start:]
+			}
+			sb.WriteString(fmt.Sprintf("  Recent output: %s\n", strings.TrimSpace(recent)))
+		}
+	}
+	return sb.String()
+}
+
 func (o *orchestrator) workerNames() []string {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
@@ -281,7 +352,13 @@ const maxQuestionDepth = 5
 
 func (o *orchestrator) spawnClaude(w *workerState, prompt string, isContinue bool, questionDepth int) {
 	// Use "--" to separate flags from prompt (prevents flag injection)
-	args := []string{"-p", "--output-format", "stream-json", "--permission-mode", "auto"}
+	args := []string{"-p", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions"}
+	if m := getClaudeModel(); m != "" {
+		args = append(args, "--model", m)
+	}
+	if t := getThinkingBudget(); t != "" {
+		args = append(args, "--effort", t)
+	}
 
 	w.mu.Lock()
 	sid := w.sessionID
@@ -294,6 +371,9 @@ func (o *orchestrator) spawnClaude(w *workerState, prompt string, isContinue boo
 
 	cmd := exec.CommandContext(o.ctx, claudeBin, args...)
 	cmd.Dir = w.repoPath
+
+	var stderrBuf strings.Builder
+	cmd.Stderr = &stderrBuf
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -313,14 +393,20 @@ func (o *orchestrator) spawnClaude(w *workerState, prompt string, isContinue boo
 	}
 
 	var assistantText strings.Builder
+	resultSeen := false
+	resultIsError := false
 	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
+	// 10MB cap so a single large stream-json event does not trip
+	// bufio.ErrTooLong and silently truncate output / drop a question.
+	const maxScanBuf = 10 * 1024 * 1024
+	scanner.Buffer(make([]byte, 64*1024), maxScanBuf)
 
 	for scanner.Scan() {
 		// Check for cancellation
 		select {
 		case <-o.ctx.Done():
-			cmd.Process.Kill()
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
 			return
 		default:
 		}
@@ -347,17 +433,23 @@ func (o *orchestrator) spawnClaude(w *workerState, prompt string, isContinue boo
 		}
 
 		if eventType == "assistant" {
-			switch c := event["content"].(type) {
-			case string:
-				assistantText.WriteString(c)
-				o.emitOutput(w, c)
-			case []interface{}:
-				for _, block := range c {
-					if m, ok := block.(map[string]interface{}); ok {
-						if m["type"] == "text" {
-							if t, ok := m["text"].(string); ok {
-								assistantText.WriteString(t)
-								o.emitOutput(w, t)
+			// Claude Code nests the assistant message under "message":
+			// {"type":"assistant","message":{"content":[{"type":"text",...}]}}
+			// Emit text blocks for LIVE DISPLAY ONLY. Do NOT append to
+			// assistantText: the final "result" event already carries the
+			// full final text that feeds extractQuestion/completion detection,
+			// so appending here would double-feed the question extractor.
+			if msg, ok := event["message"].(map[string]interface{}); ok {
+				switch c := msg["content"].(type) {
+				case string:
+					o.emitOutput(w, c)
+				case []interface{}:
+					for _, block := range c {
+						if m, ok := block.(map[string]interface{}); ok {
+							if m["type"] == "text" {
+								if t, ok := m["text"].(string); ok {
+									o.emitOutput(w, t)
+								}
 							}
 						}
 					}
@@ -377,6 +469,13 @@ func (o *orchestrator) spawnClaude(w *workerState, prompt string, isContinue boo
 		}
 
 		if eventType == "result" {
+			resultSeen = true
+			if b, ok := event["is_error"].(bool); ok && b {
+				resultIsError = true
+			}
+			if st, ok := event["subtype"].(string); ok && st != "success" {
+				resultIsError = true
+			}
 			if sid, ok := event["session_id"].(string); ok {
 				w.mu.Lock()
 				w.sessionID = sid
@@ -399,9 +498,50 @@ func (o *orchestrator) spawnClaude(w *workerState, prompt string, isContinue boo
 		}
 	}
 
-	cmd.Wait()
+	// Check for scanner errors (e.g. bufio.ErrTooLong on an oversized event)
+	// before Wait(). A scan error is indistinguishable from clean EOF, so an
+	// unchecked failure would silently truncate output and could drop a
+	// question or the result event entirely.
+	scanErr := scanner.Err()
+
+	waitErr := cmd.Wait()
 
 	fullText := assistantText.String()
+
+	// If scanning failed and we never saw a result event, the run did not
+	// complete cleanly: mark it failed with an explanatory message rather
+	// than silently treating it as completed. If a result event was already
+	// processed, the run legitimately finished and is not turned into a failure.
+	if scanErr != nil && !resultSeen {
+		detail := fmt.Sprintf("output stream read error: %v", scanErr)
+		w.mu.Lock()
+		w.errMsg = detail
+		w.mu.Unlock()
+		o.emitOutput(w, fmt.Sprintf("\n[Error: %s]\n", detail))
+		o.setStatus(w, statusFailed)
+		return
+	}
+
+	if waitErr != nil || resultIsError {
+		errDetail := strings.TrimSpace(stderrBuf.String())
+		if errDetail == "" {
+			if waitErr != nil {
+				errDetail = waitErr.Error()
+			} else {
+				errDetail = "claude reported an error result"
+			}
+		}
+		if trimmed := strings.TrimSpace(fullText); trimmed != "" {
+			errDetail = errDetail + ": " + trimmed
+		}
+		w.mu.Lock()
+		w.errMsg = errDetail
+		w.mu.Unlock()
+		o.emitOutput(w, fmt.Sprintf("\n[Error: %s]\n", errDetail))
+		o.setStatus(w, statusFailed)
+		return
+	}
+
 	if q := extractQuestion(fullText); q != nil {
 		wq := &workerQuestion{workerName: w.name, text: q.Text, options: q.Options}
 		w.mu.Lock()
@@ -425,9 +565,12 @@ func (o *orchestrator) spawnClaude(w *workerState, prompt string, isContinue boo
 		// Escalate to user
 		select {
 		case o.questionCh <- workerQuestionMsg{name: w.name, text: q.Text, options: q.Options}:
-		default:
+		case <-o.ctx.Done():
 		}
 	} else {
+		w.mu.Lock()
+		w.finalText = fullText
+		w.mu.Unlock()
 		o.setStatus(w, statusCompleted)
 	}
 }
@@ -460,14 +603,23 @@ func extractQuestion(text string) *questionJSON {
 	return nil
 }
 
+func (o *orchestrator) setMasterSpec(s string) {
+	o.mu.Lock()
+	o.masterSpec = s
+	o.mu.Unlock()
+}
+
 func (o *orchestrator) askManager(workerName, questionText string) string {
+	o.mu.RLock()
+	spec := o.masterSpec
+	o.mu.RUnlock()
 	prompt := managerSystemPrompt + "\n\n## Master Project Specification\n\n" +
-		o.masterSpec + "\n\n## Question from worker '" + workerName + "'\n\n" + questionText
+		spec + "\n\n## Question from worker '" + workerName + "'\n\n" + questionText
 
 	ctx, cancel := context.WithTimeout(o.ctx, time.Duration(managerTimeout)*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, claudeBin, "-p", "--", prompt)
+	cmd := exec.CommandContext(ctx, claudeBin, "-p", "--dangerously-skip-permissions", "--", prompt)
 	out, err := cmd.Output()
 	if err != nil {
 		return ""

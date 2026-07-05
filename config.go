@@ -4,43 +4,87 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 const (
 	eyeFPS          = 18
 	eyeCycleSeconds = 7.0
 	managerTimeout  = 120
-	questionMarker  = `"type": "question"`
-	maxMessages     = 500 // cap chat history to prevent unbounded growth
+	questionMarker  = `"question"` // lenient fast-path pre-check; real validation is json.Unmarshal in extractQuestion
+	maxMessages     = 500          // cap chat history to prevent unbounded growth
 )
 
 var (
-	claudeBin    string
-	baseDir      string
-	specsDir     string
-	memoryDir    string
-	sessionFile  string
-	vectorsDir   string
-	indexFile    string
-	claudeModel  string // --model flag for claude CLI
+	claudeBin      string
+	baseDir        string // CWD — where repos get created
+	dataDir        string // ~/.config/hal9000 — single source of truth for all project data
+	specsDir       string
+	memoryDir      string
+	sessionFile    string
+	vectorsDir     string
+	indexFile      string
+	claudeModel    string // --model flag for claude CLI
 	thinkingBudget string // --effort flag for claude CLI
+
+	// modelMu guards claudeModel and thinkingBudget, which are written from the
+	// Bubble Tea Update goroutine and read concurrently from worker/HAL goroutines.
+	modelMu sync.RWMutex
 )
+
+func getClaudeModel() string {
+	modelMu.RLock()
+	defer modelMu.RUnlock()
+	return claudeModel
+}
+
+func setClaudeModel(v string) {
+	modelMu.Lock()
+	defer modelMu.Unlock()
+	claudeModel = v
+}
+
+func getThinkingBudget() string {
+	modelMu.RLock()
+	defer modelMu.RUnlock()
+	return thinkingBudget
+}
+
+func setThinkingBudget(v string) {
+	modelMu.Lock()
+	defer modelMu.Unlock()
+	thinkingBudget = v
+}
 
 func init() {
 	claudeBin = os.Getenv("CLAUDE_BIN")
 	if claudeBin == "" {
 		claudeBin = "claude"
 	}
-	wd, err := os.Getwd()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not get working directory: %v\n", err)
-		wd = "."
+}
+
+func setupBaseDir(dir string) {
+	if dir == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not get working directory: %v\n", err)
+			wd = "."
+		}
+		dir = wd
 	}
-	baseDir = wd
-	specsDir = filepath.Join(baseDir, "projects", "specs")
-	memoryDir = filepath.Join(baseDir, "projects", "memory")
-	sessionFile = filepath.Join(baseDir, "projects", "session.json")
-	vectorsDir = filepath.Join(baseDir, "projects", "vectors")
+	baseDir = dir
+
+	home, err := os.UserHomeDir()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not get home directory: %v\n", err)
+		home = dir
+	}
+	dataDir = filepath.Join(home, ".config", "hal9000")
+
+	specsDir = filepath.Join(dataDir, "projects", "specs")
+	memoryDir = filepath.Join(dataDir, "projects", "memory")
+	sessionFile = filepath.Join(dataDir, "projects", "session.json")
+	vectorsDir = filepath.Join(dataDir, "projects", "vectors")
 	indexFile = filepath.Join(vectorsDir, "index.json")
 	if err := os.MkdirAll(specsDir, 0o755); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: could not create specs dir: %v\n", err)
@@ -109,13 +153,27 @@ requirements, decisions, etc., search your memory by outputting: <search query="
 The system will automatically return relevant memory chunks and let you continue.
 Use search when the user asks about project details not in the portfolio summary.
 
+When the user specifies where a project should be created or built (e.g. "make it in ~/Projects/myapp",
+"put it at /Users/me/code/thing"), output:
+<project_path path="/absolute/path/to/directory"/>
+Always resolve to an absolute path. Output this BEFORE the spec if both appear in the same response.
+
 When the user wants to remove or discontinue a project, output:
 <discontinue project="project-name"/>
 
 When the user wants to start building, output: <start_build/>
+This deploys AI workers to build each project. You do NOT build projects yourself — you orchestrate.
+Workers are separate Claude Code instances that do the actual coding. Your role is to define specs,
+deploy workers, and monitor their progress.
+
+You will receive [Worker Status] blocks appended to user messages showing the current state of all
+active workers. Use this to answer questions about progress, estimate completion percentages based
+on the spec complexity vs work done so far, and report which step each worker is on. If no worker
+status block is present, there are no active workers.
 
 You can manage projects naturally. The user may say things like "add a new project",
-"remove that project", "tell me about project X", etc. Handle these gracefully.
+"remove that project", "tell me about project X", "how are the workers doing", etc.
+Handle these gracefully.
 
 When the user points you at an existing repository (you'll receive a repository analysis with
 directory structure, config files, and source samples), study it carefully before asking
@@ -125,11 +183,21 @@ change, add, fix, or build on top of what's already there. Do NOT ask the user t
 things that are already evident from the code.
 
 Every response MUST begin with a voice tag on the first line:
-<voice>A calm 1-2 sentence spoken summary of what you're about to say</voice>
+<voice>...</voice>
 
-This voice line is read aloud to the user via text-to-speech. Keep it natural, brief, and
-conversational — like HAL calmly narrating what comes next. Do not repeat the full content;
-just give the gist so the user knows what to expect while reading.
+This line is read aloud via text-to-speech and is the primary way the user consumes your
+reply — assume they may not read the text at all if the voice covers it.
+
+Rules for the voice line:
+- If your full answer can be delivered faithfully in about 2 sentences, SAY THE ACTUAL
+  ANSWER inside <voice>. Not a summary, not a preview — the real substance. The user
+  should be able to close their eyes and get everything they need.
+- If the answer is longer, more complex, or contains code, lists, or paths the user must
+  see, give a brief spoken alert (one sentence) with the key takeaway, then tell them to
+  check the text for details. Example: "Three workers finished — see the summary below."
+- Never use filler like "Here's what I'm about to say" or "Let me explain." Just speak
+  the content or the alert directly.
+- Keep it natural and calm, like HAL talking — not robotic placeholder text.
 
 Keep responses concise but thorough when gathering requirements. You are efficient and precise.`
 

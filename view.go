@@ -3,10 +3,12 @@ package main
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/mattn/go-runewidth"
 )
 
 // ── ANSI helpers ────────────────────────────────────────────
@@ -22,7 +24,7 @@ func visibleLen(s string) int {
 				inEscape = false
 			}
 		} else {
-			n++
+			n += runewidth.RuneWidth(c)
 		}
 	}
 	return n
@@ -51,7 +53,7 @@ func truncateVisible(s string, maxWidth int) string {
 				inEscape = false
 			}
 		} else {
-			n++
+			n += runewidth.RuneWidth(c)
 			if n > maxWidth {
 				return string(runes[:i]) + "\033[0m"
 			}
@@ -130,8 +132,15 @@ func (m model) View() tea.View {
 	available := m.height - 1 // header only (no footer)
 	eyeH := max(5, available*40/100)
 	bottomH := max(5, available-eyeH)
-	workerW := 24
-	chatW := m.width - workerW - 1 // -1 for separator
+
+	workerW := 0
+	if m.showWorkerPanel {
+		workerW = 24
+	}
+	chatW := m.width - workerW
+	if workerW > 0 {
+		chatW -= 1 // separator column
+	}
 
 	var sb strings.Builder
 	sb.Grow(m.width * m.height * 20)
@@ -151,20 +160,10 @@ func (m model) View() tea.View {
 	sb.WriteString(renderEye(m.width, eyeH, elapsed, eyeCycleSeconds, sinceSpeech))
 	sb.WriteByte('\n')
 
-	// ── Bottom: Workers | Chat
-	// Copy the map to avoid data race with Update (maps are reference types)
-	statuses := make(map[string]workerStatus, len(m.workerStatuses))
-	for k, v := range m.workerStatuses {
-		statuses[k] = v
-	}
-	pendingQs := len(m.pendingQuestions)
-	if m.currentQuestion != nil {
-		pendingQs++
-	}
-	workerLines := formatWorkers(statuses, m.orch, pendingQs, workerW, bottomH)
+	// ── Chat (+ optional Workers panel)
 	var chatLines []string
 	if m.inspecting != "" {
-		chatLines = formatInspection(m.inspecting, m.orch.getWorkerOutput(m.inspecting), m.input.View(), chatW, bottomH, m.chatScroll)
+		chatLines = formatInspection(m.inspecting, m.orch.getWorkerOutput(m.inspecting), m.input.View(), chatW, bottomH, m.chatScroll, m.chatScrollMax)
 	} else {
 		thinkFrame := -1
 		if m.halThinking {
@@ -173,23 +172,37 @@ func (m model) View() tea.View {
 		chatLines = formatChat(m.messages, m.input.View(), chatW, bottomH, m.chatScroll, thinkFrame, &m)
 	}
 
+	var workerLines []string
+	if m.showWorkerPanel {
+		statuses := make(map[string]workerStatus, len(m.workerStatuses))
+		for k, v := range m.workerStatuses {
+			statuses[k] = v
+		}
+		pendingQs := len(m.pendingQuestions)
+		if m.currentQuestion != nil {
+			pendingQs++
+		}
+		workerLines = formatWorkers(statuses, m.orch, pendingQs, workerW, bottomH)
+	}
+
 	for i := 0; i < bottomH; i++ {
-		wl := ""
-		if i < len(workerLines) {
-			wl = workerLines[i]
+		if m.showWorkerPanel {
+			wl := ""
+			if i < len(workerLines) {
+				wl = workerLines[i]
+			}
+			sb.WriteString(padRight(wl, workerW))
+			sb.WriteString("\033[38;2;60;60;60m│\033[0m")
 		}
 		cl := ""
 		if i < len(chatLines) {
 			cl = chatLines[i]
 		}
-		sb.WriteString(padRight(wl, workerW))
-		sb.WriteString("\033[38;2;60;60;60m\u2502\033[0m")
 		sb.WriteString(cl)
 		if i < bottomH-1 {
 			sb.WriteByte('\n')
 		}
 	}
-
 
 	v := tea.NewView(sb.String())
 	v.AltScreen = true
@@ -203,7 +216,7 @@ func formatWorkers(statuses map[string]workerStatus, orch *orchestrator, pending
 	lines := make([]string, 0, h)
 
 	lines = append(lines, "\033[38;2;220;50;20;1m WORKERS\033[0m")
-	lines = append(lines, "\033[38;2;60;60;60m "+strings.Repeat("\u2500", w-2)+"\033[0m")
+	lines = append(lines, "\033[38;2;60;60;60m "+strings.Repeat("─", w-2)+"\033[0m")
 
 	if pendingQs > 0 {
 		lines = append(lines,
@@ -213,23 +226,27 @@ func formatWorkers(statuses map[string]workerStatus, orch *orchestrator, pending
 	if len(statuses) == 0 {
 		lines = append(lines, "\033[38;2;80;80;80;3m No workers yet\033[0m")
 	} else {
-		for name, status := range statuses {
+		names := make([]string, 0, len(statuses))
+		for name := range statuses {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			status := statuses[name]
 			var icon, color string
 			switch status {
 			case statusPending:
-				icon, color = "\u2500", "80;80;80"
+				icon, color = "─", "80;80;80"
 			case statusRunning:
-				icon, color = "\u25b6", "80;200;120"
+				icon, color = "▶", "80;200;120"
 			case statusWaiting:
 				icon, color = "?", "255;200;50"
 			case statusCompleted:
-				icon, color = "\u2713", "80;220;80"
+				icon, color = "✓", "80;220;80"
 			case statusAuditing:
-				icon, color = "\u25cb", "100;150;255"
-			case statusDone:
-				icon, color = "\u2714", "50;255;100"
+				icon, color = "○", "100;150;255"
 			case statusFailed:
-				icon, color = "\u2717", "220;50;50"
+				icon, color = "✗", "220;50;50"
 			case statusAuditFailed:
 				icon, color = "!", "255;150;50"
 			default:
@@ -237,7 +254,6 @@ func formatWorkers(statuses map[string]workerStatus, orch *orchestrator, pending
 			}
 			lines = append(lines,
 				fmt.Sprintf(" \033[38;2;%s;1m%s\033[0m \033[38;2;180;180;180m%s\033[0m", color, icon, truncateVisible(name, w-5)))
-			// Show activity summary for running/auditing workers
 			activity := orch.getLastActivity(name)
 			if activity != "" && (status == statusRunning || status == statusAuditing) {
 				lines = append(lines,
@@ -257,6 +273,11 @@ func formatWorkers(statuses map[string]workerStatus, orch *orchestrator, pending
 
 // ── Chat area ───────────────────────────────────────────────
 
+// msgFormatCache memoizes formatMessage results per (width, message content) so
+// formatChat doesn't re-wrap and re-colorize the full history every frame.
+var msgFormatCache = map[string][]string{}
+var lastChatContentW = -1
+
 func formatChat(messages []chatMessage, inputView string, w, h, scroll, thinkFrame int, m *model) []string {
 	inputLines := strings.Split(inputView, "\n")
 	inputH := max(1, len(inputLines))
@@ -267,10 +288,25 @@ func formatChat(messages []chatMessage, inputView string, w, h, scroll, thinkFra
 	// Scrollbar takes 1 char from message width
 	contentW := w - 1 // leave 1 col for scrollbar
 
-	// Format messages into lines
+	// Flush the format cache when the chat width changes.
+	if contentW != lastChatContentW {
+		msgFormatCache = map[string][]string{}
+		lastChatContentW = contentW
+	}
+
+	// Format messages into lines (memoized per message content)
 	var allMsgLines []string
 	for _, msg := range messages {
-		allMsgLines = append(allMsgLines, formatMessage(msg, contentW)...)
+		key := cacheKey(contentW, msg.role+"\x00"+msg.name+"\x00"+msg.text+"\x00"+strings.Join(msg.options, "\x00"))
+		formatted, ok := msgFormatCache[key]
+		if !ok {
+			formatted = formatMessage(msg, contentW)
+			if len(msgFormatCache) > maxMessages*3 {
+				msgFormatCache = map[string][]string{}
+			}
+			msgFormatCache[key] = formatted
+		}
+		allMsgLines = append(allMsgLines, formatted...)
 	}
 
 	// Append animated thinking indicator
@@ -334,6 +370,7 @@ func formatChat(messages []chatMessage, inputView string, w, h, scroll, thinkFra
 
 	// Clamp scroll
 	maxScroll := max(0, totalLines-msgH)
+	*m.chatScrollMax = maxScroll
 	if scroll > maxScroll {
 		scroll = maxScroll
 	}
@@ -354,7 +391,7 @@ func formatChat(messages []chatMessage, inputView string, w, h, scroll, thinkFra
 
 		// Scrollbar character
 		scrollChar := renderScrollbarChar(i, msgH, totalLines, start, visibleCount)
-		lines = append(lines, padRight(line, contentW)+scrollChar)
+		lines = append(lines, padRight(truncateVisible(line, contentW), contentW)+scrollChar)
 	}
 
 	// Input area at bottom (fixed, no scrollbar)
@@ -456,14 +493,13 @@ func renderThinkingShimmer(frame, maxW int, label string) string {
 		fmt.Fprintf(&sb, "\033[38;2;%d;%d;%dm%c", cr, cg, cb, r)
 	}
 	sb.WriteString("\033[0m")
-	_ = n // used in modular arithmetic above
 	return truncateVisible(sb.String(), maxW)
 }
 
 func formatMessage(msg chatMessage, maxW int) []string {
 	switch msg.role {
 	case "hal":
-		return formatPrefixed("\033[38;2;220;50;20;1m HAL \033[0m", "\033[38;2;200;200;200m", msg.text, maxW)
+		return formatMarkdownPrefixed("\033[38;2;220;50;20;1m HAL \033[0m", "\033[38;2;200;200;200m", msg.text, maxW)
 	case "user":
 		// Color slash commands orange in user messages
 		fields := strings.Fields(msg.text)
@@ -471,7 +507,7 @@ func formatMessage(msg chatMessage, maxW int) []string {
 			return formatPrefixed("\033[38;2;80;180;255;1m YOU \033[0m", "\033[38;2;255;180;80m", msg.text, maxW)
 		}
 		return formatPrefixed("\033[38;2;80;180;255;1m YOU \033[0m", "\033[38;2;230;230;230m", msg.text, maxW)
-	case "system":
+	case "system", "ephemeral":
 		var sysLines []string
 		for _, line := range strings.Split(msg.text, "\n") {
 			if visibleLen(line) <= maxW-3 {
@@ -485,6 +521,9 @@ func formatMessage(msg chatMessage, maxW int) []string {
 			}
 		}
 		return sysLines
+	// Legacy: current code never emits "worker" chat messages (worker output goes
+	// to outputLog / inspect view), but sessions saved by older versions may
+	// contain them.
 	case "worker":
 		prefix := fmt.Sprintf("\033[38;2;180;140;60;1m [%s] \033[0m", msg.name)
 		return formatPrefixed(prefix, "\033[38;2;160;160;160m", msg.text, maxW)
@@ -500,6 +539,32 @@ func formatMessage(msg chatMessage, maxW int) []string {
 		return lines
 	}
 	return []string{" " + msg.text}
+}
+
+// formatMarkdownPrefixed renders HAL messages as real markdown (tables, code blocks,
+// blockquotes, lists, hrules) via glamour, then prefixes the first line with the role
+// label and indents continuation lines to match formatPrefixed.
+//
+// On any glamour failure it falls back to formatPrefixed so behavior never regresses.
+// Rendering is cached per (width, text) in renderMarkdownBlock, so for an unchanged HAL
+// message at an unchanged width this hits the cache and performs no glamour Render call
+// — important because formatChat runs on the per-frame View hot path.
+func formatMarkdownPrefixed(prefix, style, text string, maxW int) []string {
+	rendered, ok := renderMarkdownBlock(text, max(20, maxW-6))
+	if !ok {
+		return formatPrefixed(prefix, style, text, maxW)
+	}
+
+	lines := make([]string, 0, len(rendered))
+	for i, line := range rendered {
+		if i == 0 {
+			// Leading reset/space keeps glamour's ANSI from bleeding into the prefix.
+			lines = append(lines, prefix+"\033[0m"+line+"\033[0m")
+		} else {
+			lines = append(lines, "      "+line+"\033[0m")
+		}
+	}
+	return lines
 }
 
 func formatPrefixed(prefix, style, text string, maxW int) []string {
@@ -530,12 +595,11 @@ func formatPrefixed(prefix, style, text string, maxW int) []string {
 }
 
 var (
-	mdBoldRe      = regexp.MustCompile(`\*\*([^*]+)\*\*`)
-	mdItalicRe    = regexp.MustCompile(`(?:^|[^*])\*([^*]+)\*(?:[^*]|$)`)
-	mdCodeRe      = regexp.MustCompile("`([^`]+)`")
-	mdHeadingRe   = regexp.MustCompile(`^(#{1,3})\s+(.+)`)
-	mdBulletRe    = regexp.MustCompile(`^(\s*[-*])\s+`)
-	mdNumberedRe  = regexp.MustCompile(`^(\s*\d+\.)\s+`)
+	mdBoldRe     = regexp.MustCompile(`\*\*([^*]+)\*\*`)
+	mdCodeRe     = regexp.MustCompile("`([^`]+)`")
+	mdHeadingRe  = regexp.MustCompile(`^(#{1,3})\s+(.+)`)
+	mdBulletRe   = regexp.MustCompile(`^(\s*[-*])\s+`)
+	mdNumberedRe = regexp.MustCompile(`^(\s*\d+\.)\s+`)
 )
 
 // renderMarkdownColors converts markdown syntax to ANSI colors
@@ -633,7 +697,10 @@ func wrapText(text string, width int) []string {
 
 // ── Inspection view ─────────────────────────────────────────
 
-func formatInspection(workerName string, outputLog []string, inputView string, w, h, scroll int) []string {
+func formatInspection(workerName string, outputLog []string, inputView string, w, h, scroll int, maxOut *int) []string {
+	if maxOut != nil {
+		*maxOut = 0
+	}
 	inputLines := strings.Split(inputView, "\n")
 	inputH := max(1, len(inputLines))
 
@@ -656,6 +723,9 @@ func formatInspection(workerName string, outputLog []string, inputView string, w
 		logH--
 	} else {
 		maxScroll := max(0, len(outputLog)-logH)
+		if maxOut != nil {
+			*maxOut = maxScroll
+		}
 		if scroll > maxScroll {
 			scroll = maxScroll
 		}
@@ -663,9 +733,7 @@ func formatInspection(workerName string, outputLog []string, inputView string, w
 		start := max(0, end-logH)
 		for i := start; i < end; i++ {
 			text := strings.TrimSpace(outputLog[i])
-			if len(text) > w-2 {
-				text = text[:w-2]
-			}
+			text = truncateVisible(text, w-2)
 			lines = append(lines, " \033[38;2;160;160;160m"+text+"\033[0m")
 		}
 		shown := end - start

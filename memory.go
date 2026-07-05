@@ -20,9 +20,10 @@ var validTopics = map[string]string{
 	"notes":        "notes.md",
 }
 
+var projectNameRe = regexp.MustCompile(`[^a-z0-9\-]`)
+
 func sanitizeProjectName(name string) string {
-	re := regexp.MustCompile(`[^a-z0-9\-]`)
-	safe := re.ReplaceAllString(strings.ToLower(strings.TrimSpace(name)), "-")
+	safe := projectNameRe.ReplaceAllString(strings.ToLower(strings.TrimSpace(name)), "-")
 	if safe == "" || safe == "-" {
 		safe = "project"
 	}
@@ -134,14 +135,6 @@ func removeFromPortfolio(projectName string) {
 
 // ── Load helpers ────────────────────────────────────────────
 
-func loadProjectMemory(projectName, topic string) string {
-	data, err := os.ReadFile(topicFilePath(projectName, topic))
-	if err != nil {
-		return ""
-	}
-	return string(data)
-}
-
 func listProjectTopics(projectName string) []string {
 	dir := projectMemDir(projectName)
 	entries, err := os.ReadDir(dir)
@@ -216,9 +209,24 @@ var memoryTagRe = regexp.MustCompile(`<memory project="([^"]+)"(?:\s+topic="([^"
 var portfolioTagRe = regexp.MustCompile(`<portfolio project="([^"]+)">([\s\S]*?)</portfolio>`)
 var searchTagRe = regexp.MustCompile(`<search query="([^"]+)"\s*/?>`)
 var discontinueTagRe = regexp.MustCompile(`<discontinue project="([^"]+)"\s*/>`)
+var projectPathTagRe = regexp.MustCompile(`<project_path path="([^"]+)"\s*/?>`)
 var voiceTagRe = regexp.MustCompile(`<voice>([\s\S]*?)</voice>`)
 var specTagRe = regexp.MustCompile(`<spec>[\s\S]*?</spec>`)
 var startBuildTagRe = regexp.MustCompile(`<start_build\s*/?>`)
+
+func extractProjectPath(text string) string {
+	m := projectPathTagRe.FindStringSubmatch(text)
+	if len(m) < 2 {
+		return ""
+	}
+	// Reject relative or traversal-containing model-supplied paths; only
+	// allow legitimate absolute locations (matches the repo_path validation in listSpecs, hal.go).
+	p := filepath.Clean(m[1])
+	if !filepath.IsAbs(p) || strings.Contains(m[1], "..") || strings.Contains(p, "..") {
+		return ""
+	}
+	return p
+}
 
 func extractAllMemories(text string) []memoryEntry {
 	matches := memoryTagRe.FindAllStringSubmatch(text, -1)
@@ -283,6 +291,7 @@ func cleanDisplayText(text string) string {
 	text = portfolioTagRe.ReplaceAllString(text, "")
 	text = searchTagRe.ReplaceAllString(text, "")
 	text = discontinueTagRe.ReplaceAllString(text, "")
+	text = projectPathTagRe.ReplaceAllString(text, "")
 	text = voiceTagRe.ReplaceAllString(text, "")
 	text = specTagRe.ReplaceAllString(text, "")
 	text = startBuildTagRe.ReplaceAllString(text, "")

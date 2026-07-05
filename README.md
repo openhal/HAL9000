@@ -12,7 +12,7 @@ An AI project orchestrator powered by Claude Code. HAL manages multiple software
 
 ## Requirements
 
-- **Go 1.21+** — [install](https://go.dev/dl/)
+- **Go 1.24+** — [install](https://go.dev/dl/)
 - **Claude Code CLI** — `npm install -g @anthropic-ai/claude-code`
 - **macOS** (voice synthesis uses `say` as fallback; Piper TTS is auto-downloaded)
 
@@ -36,8 +36,9 @@ Or use the launcher script which auto-rebuilds when source files change:
 ```
 hal9000 [flags]
 
+  --dir <path>          Working directory (default: current directory)
   --model <model>       Claude model (sonnet, opus, haiku)
-  --thinking <budget>   Thinking budget (e.g. 10000, high, low)
+  --thinking <level>    Effort level (low, medium, high, max)
   --version             Show version
 ```
 
@@ -50,6 +51,9 @@ hal9000 [flags]
 | `/scan <path>` | Scan a repo for HAL to analyze and memorize |
 | `/discontinue` | Remove a project |
 | `/inspect` | View a worker's output |
+| `/questions` | View & answer pending worker questions (alias `/q`) |
+| `/panel [on\|off]` | Toggle the worker panel |
+| `/voice` | Change voice |
 | `/search <query>` | Search project memory using RAG |
 | `/memory` | Browse stored memory by project and topic |
 | `/forget <project>` | Delete a project's memory |
@@ -57,7 +61,7 @@ hal9000 [flags]
 | `/model` | Change Claude model and thinking effort |
 | `/new` | Start a fresh session |
 | `/commands` | Show help |
-| `/clear` | Clear chat (keeps last message) |
+| `/clear` | Clear chat history |
 
 ### Keybindings
 
@@ -67,7 +71,9 @@ hal9000 [flags]
 | `Shift+Enter` | New line |
 | `Ctrl+B` | Start build |
 | `Ctrl+Y` | Copy last HAL response |
+| `Ctrl+W` | Cycle worker inspection |
 | `Ctrl+C` | Interrupt HAL / quit |
+| `Ctrl+Q` | Quit (same as Ctrl+C) |
 | `Esc` | Interrupt HAL / clear input |
 | `PgUp / PgDn` | Scroll chat |
 

@@ -10,7 +10,7 @@ type slashCommand struct {
 // commandArgCount returns how many argument words a command expects (0 or 1).
 func commandArgCount(name string) int {
 	switch name {
-	case "scan", "discontinue", "inspect", "search", "memory", "forget":
+	case "scan", "discontinue", "search", "memory", "forget", "inspect":
 		return 1
 	default:
 		return 0
@@ -35,8 +35,6 @@ func parseCommand(text string) *slashCommand {
 		return &slashCommand{name: "scan", arg: arg}
 	case "discontinue":
 		return &slashCommand{name: "discontinue", arg: arg}
-	case "inspect":
-		return &slashCommand{name: "inspect", arg: arg}
 	case "search":
 		return &slashCommand{name: "search", arg: arg}
 	case "memory":
@@ -51,8 +49,14 @@ func parseCommand(text string) *slashCommand {
 		return &slashCommand{name: "commands", arg: arg}
 	case "clear":
 		return &slashCommand{name: "clear", arg: arg}
+	case "voice":
+		return &slashCommand{name: "voice", arg: arg}
 	case "questions", "q":
 		return &slashCommand{name: "questions", arg: arg}
+	case "panel":
+		return &slashCommand{name: "panel", arg: arg}
+	case "inspect":
+		return &slashCommand{name: "inspect", arg: arg}
 	default:
 		return nil
 	}
