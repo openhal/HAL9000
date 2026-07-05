@@ -659,8 +659,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 						return m, tea.Batch(cmds...)
 					case "model":
 						if cmd.arg != "" {
-							setClaudeModel(cmd.arg)
-							m.addMsg("system", "", fmt.Sprintf("Model set to: %s", getClaudeModel()), nil)
+							if resolved, ok := resolveModelArg(cmd.arg); ok {
+								setClaudeModel(resolved)
+								m.addMsg("system", "", fmt.Sprintf("Model set to: %s", resolved), nil)
+							} else {
+								m.addMsg("system", "", fmt.Sprintf("Unknown model '%s'. Known: %s", cmd.arg, knownModelNames()), nil)
+							}
 						} else {
 							// Find current model cursor
 							cur := 0
@@ -840,7 +844,9 @@ Keys
 			if voiceLine != "" {
 				m.voice.sayAsync(voiceLine)
 			} else {
-				m.voice.sayShort(firstSentence(displayText))
+				// No <voice> tag — the first sentence IS the answer, so speak
+				// it in full rather than routing through sayShort's cap.
+				m.voice.sayAsync(firstSentence(displayText))
 			}
 
 			mems := extractAllMemories(msg.text)
@@ -1392,6 +1398,33 @@ var claudeModelList = []claudeModelEntry{
 	{"Opus 4.6", "claude-opus-4-6"},
 	{"Sonnet 4.6", "claude-sonnet-4-6"},
 	{"Haiku 4.5", "claude-haiku-4-5-20251001"},
+}
+
+// modelAliases are shorthand names the claude CLI accepts directly.
+var modelAliases = map[string]bool{"opus": true, "sonnet": true, "haiku": true}
+
+// resolveModelArg validates a user-supplied model name against known aliases,
+// IDs, and display names. Returns the value to pass to the claude CLI.
+func resolveModelArg(arg string) (string, bool) {
+	a := strings.ToLower(strings.TrimSpace(arg))
+	if modelAliases[a] {
+		return a, true
+	}
+	for _, e := range claudeModelList {
+		if a == e.id || a == strings.ToLower(e.display) {
+			return e.id, true
+		}
+	}
+	return "", false
+}
+
+// knownModelNames lists accepted /model arguments for error messages.
+func knownModelNames() string {
+	names := []string{"opus", "sonnet", "haiku"}
+	for _, e := range claudeModelList {
+		names = append(names, e.id)
+	}
+	return strings.Join(names, ", ")
 }
 
 var effortLevels = []string{"low", "medium", "high", "max"}
