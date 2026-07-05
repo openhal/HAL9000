@@ -247,6 +247,35 @@ func (m *model) addMsg(role, name, text string, options []string) {
 	}
 }
 
+// upsertProgress maintains one live progress line per worker in the chat.
+// When the activity changes, the line moves to the bottom of the chat so the
+// latest status is where the user is looking; otherwise it stays put.
+func (m *model) upsertProgress(name, activity string) {
+	for i := len(m.messages) - 1; i >= 0; i-- {
+		if m.messages[i].role == "progress" && m.messages[i].name == name {
+			if m.messages[i].text == activity {
+				return
+			}
+			m.messages = append(m.messages[:i], m.messages[i+1:]...)
+			break
+		}
+	}
+	m.addMsg("progress", name, activity, nil)
+}
+
+// clearProgress removes a worker's live progress line (worker finished,
+// failed, or was discontinued).
+func (m *model) clearProgress(name string) {
+	kept := m.messages[:0]
+	for _, msg := range m.messages {
+		if msg.role == "progress" && msg.name == name {
+			continue
+		}
+		kept = append(kept, msg)
+	}
+	m.messages = kept
+}
+
 // ── Update ──────────────────────────────────────────────────
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -912,6 +941,10 @@ Keys
 	case workerStatusMsg:
 		m.workerStatuses[msg.name] = msg.status
 		switch msg.status {
+		case statusCompleted, statusFailed, statusAuditFailed:
+			m.clearProgress(msg.name)
+		}
+		switch msg.status {
 		case statusCompleted:
 			w := m.orch.getWorker(msg.name)
 			if w != nil && w.isAudit {
@@ -989,8 +1022,12 @@ Keys
 		cmds = append(cmds, waitForStatus(m.orch.statusCh))
 
 	case workerOutputMsg:
-		// Output is stored in worker's outputLog and viewable via /inspect.
-		// Don't flood the chat with every streaming fragment.
+		// Full output is stored in the worker's outputLog (viewable via
+		// /inspect); the chat gets a single live-updating activity line per
+		// worker instead of every streaming fragment.
+		if activity := m.orch.getLastActivity(msg.name); activity != "" {
+			m.upsertProgress(msg.name, activity)
+		}
 		cmds = append(cmds, waitForOutput(m.orch.outputCh))
 
 	case workerQuestionMsg:
@@ -1326,6 +1363,8 @@ func handleDiscontinue(m model, projectName string) model {
 	m.projectSpecs = append(m.projectSpecs[:found], m.projectSpecs[found+1:]...)
 
 	// Remove worker, audit worker, and built flag
+	m.clearProgress(spec.name)
+	m.clearProgress(spec.name + " (audit)")
 	delete(m.workerStatuses, spec.name)
 	delete(m.workerStatuses, spec.name+" (audit)")
 	m.orch.removeWorker(spec.name)

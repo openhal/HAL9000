@@ -60,7 +60,8 @@ func saveSession(m *model) {
 		msgs = msgs[len(msgs)-maxMessages:]
 	}
 	for _, msg := range msgs {
-		if msg.role == "ephemeral" {
+		// Ephemeral and live-progress lines are transient UI, not history.
+		if msg.role == "ephemeral" || msg.role == "progress" {
 			continue
 		}
 		sd.Messages = append(sd.Messages, chatMessageData{

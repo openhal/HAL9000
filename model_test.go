@@ -218,3 +218,48 @@ func TestHandleNewSpecBrandNewProject(t *testing.T) {
 		t.Errorf("repoPath = %q, want %q", m.projectSpecs[0].repoPath, want)
 	}
 }
+
+func TestProgressLineUpsertAndClear(t *testing.T) {
+	m := newTestModel(t)
+	m.addMsg("system", "", "build started", nil)
+
+	m.upsertProgress("shaw", "Creating database schema")
+	m.upsertProgress("shaw", "Creating database schema") // no-op, same text
+	if n := countProgress(m.messages, "shaw"); n != 1 {
+		t.Fatalf("expected 1 progress line, got %d", n)
+	}
+
+	m.addMsg("system", "", "something else", nil)
+	m.upsertProgress("shaw", "Running tests")
+	if n := countProgress(m.messages, "shaw"); n != 1 {
+		t.Fatalf("expected 1 progress line after update, got %d", n)
+	}
+	last := m.messages[len(m.messages)-1]
+	if last.role != "progress" || last.text != "Running tests" {
+		t.Errorf("updated progress line should move to bottom, got %+v", last)
+	}
+
+	// Second worker keeps its own independent line
+	m.upsertProgress("other", "Installing deps")
+	if n := countProgress(m.messages, "other"); n != 1 {
+		t.Fatalf("expected 1 progress line for other worker, got %d", n)
+	}
+
+	m.clearProgress("shaw")
+	if n := countProgress(m.messages, "shaw"); n != 0 {
+		t.Errorf("expected shaw progress cleared, got %d", n)
+	}
+	if n := countProgress(m.messages, "other"); n != 1 {
+		t.Errorf("clearProgress removed the wrong worker's line")
+	}
+}
+
+func countProgress(msgs []chatMessage, name string) int {
+	n := 0
+	for _, msg := range msgs {
+		if msg.role == "progress" && msg.name == name {
+			n++
+		}
+	}
+	return n
+}
